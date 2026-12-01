@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 lee = { path = "../../logos-execution-zone/lee/state_machine" }
 lee_core = { path = "../../logos-execution-zone/lee/state_machine/core", features = ["host"] }
-program_loader_core = { path = "../../logos-execution-zone/lez/programs/program_loader/core" }
+program_loader_core = { path = "../../logos-execution-zone/lee/program_loader" }
 sequencer_service_rpc = { path = "../../logos-execution-zone/lez/sequencer/service/rpc", features = ["client"] }
 
 anyhow = "1.0.98"

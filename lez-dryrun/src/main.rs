@@ -17,7 +17,8 @@ use std::{collections::BTreeSet, path::PathBuf, process::ExitCode};
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
-use lee::{AccountId, PublicKey};
+use lee::AccountId;
+use lee_core::signing_key::SigningKeyState;
 use lee_core::{account::Actor, native_token::NATIVE_TOKEN_PROGRAM_ID, program::PdaSeed};
 use serde_json::json;
 
@@ -233,12 +234,12 @@ fn plan_command(rpc: &str, args: &PlanArgs, json: bool) -> anyhow::Result<ExitCo
     })
 }
 
-/// An account id: base58 (with or without `Public/`), `0x` hex, `pk:<hex>` for the account of a
-/// public key, or a label.
+/// An account id: base58 (with or without `Public/`), `0x` hex, `ik:<hex>` for the account of an
+/// initial key, or a label.
 fn account(text: &str, labels: &[(String, AccountId)]) -> anyhow::Result<AccountId> {
     let text = text.trim();
-    if let Some(key) = text.strip_prefix("pk:") {
-        return Ok(AccountId::from(&public_key(key)?));
+    if let Some(key) = text.strip_prefix("ik:") {
+        return key_account(&initial_key(key)?);
     }
     if let Some(hex) = text.strip_prefix("0x") {
         let bytes: [u8; 32] = hex::decode(hex)?
@@ -257,9 +258,17 @@ fn account(text: &str, labels: &[(String, AccountId)]) -> anyhow::Result<Account
         .with_context(|| format!("{text:?} isn't base58, 0x hex, or a label given with --label"))
 }
 
-fn public_key(hex: &str) -> anyhow::Result<PublicKey> {
-    hex.parse()
-        .with_context(|| format!("{hex:?} isn't a public key (64 hex digits)"))
+/// An initial key, as `wallet account get --keys` prints it: a borsh `SigningKeyState` in hex.
+fn initial_key(hex: &str) -> anyhow::Result<SigningKeyState> {
+    hex.trim_start_matches("0x")
+        .parse()
+        .with_context(|| format!("{hex:?} isn't an initial key (66 hex digits)"))
+}
+
+/// The account an initial key starts: only a key type an account can start with gives one.
+fn key_account(key: &SigningKeyState) -> anyhow::Result<AccountId> {
+    AccountId::for_initial_key(key)
+        .with_context(|| format!("{key} is a key type no account starts with"))
 }
 
 /// A seed: a name given with `--seed NAME=…`, 0x hex, or base58.
@@ -270,7 +279,7 @@ fn parse_seed(text: &str, names: &[(String, PdaSeed)]) -> anyhow::Result<PdaSeed
     Ok(PdaSeed::new(*account(text, &[])?.value()))
 }
 
-/// `<account>[@program][:sign]`, `pda:[<owner>/]<seed>[@program]`, or `pk:<hex>[@program]`, as
+/// `<account>[@program][:sign]`, `pda:[<owner>/]<seed>[@program]`, or `ik:<hex>[@program]`, as
 /// `wallet program call` takes them.
 fn parse_spec(
     text: &str,
@@ -299,10 +308,10 @@ fn parse_spec(
             key: None,
         });
     }
-    if let Some(hex) = ident.strip_prefix("pk:") {
-        let key = public_key(hex)?;
+    if let Some(hex) = ident.strip_prefix("ik:") {
+        let key = initial_key(hex)?;
         return Ok(Spec {
-            actor: Actor::new(AccountId::from(&key), actor_program),
+            actor: Actor::new(key_account(&key)?, actor_program),
             sign,
             pda: None,
             key: Some(key),
@@ -347,5 +356,21 @@ mod tests {
         .unwrap();
         assert_eq!(spec.pda, Some((other, PdaSeed::new([7; 32]))));
         assert!(parse_spec("bob", program, &seeds, &labels).is_err());
+    }
+
+    #[test]
+    fn an_initial_key_names_its_account() {
+        // lee_core's `an_initial_key_gives_its_account_id`: Schnorr, commitment [7; 32].
+        let key = format!("00{}", "07".repeat(32));
+        let id: AccountId = "N2k68narJVM21VGmt8V6nM5o9E38ASXxAwvLZzt7XjE".parse().unwrap();
+        let program = AccountId::new([1; 32]);
+
+        let spec = parse_spec(&format!("ik:{key}"), program, &[], &[]).unwrap();
+        assert_eq!(spec.actor, Actor::new(id, program));
+        assert_eq!(spec.key.map(|key| key.to_string()), Some(key.clone()));
+        assert_eq!(account(&format!("ik:0x{key}"), &[]).unwrap(), id);
+        // The old 32-byte public key form isn't an initial key.
+        assert!(parse_spec(&format!("ik:{}", "07".repeat(32)), program, &[], &[]).is_err());
+        assert!(parse_spec(&format!("pk:{}", "07".repeat(32)), program, &[], &[]).is_err());
     }
 }
