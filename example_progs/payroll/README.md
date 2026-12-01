@@ -29,27 +29,29 @@ cargo build --release -p payroll-methods               # the guest, local RISC Z
 # -> target/riscv-guest/payroll-methods/payroll-guest/riscv32im-risc0-zkvm-elf/release/payroll.bin
 ```
 
-`Cargo.lock` and `rust-toolchain.toml` (Rust 1.94.0) come from lez-programs, as do the lints. `lee_core` comes from git tag `v0.4.0-rc3`, the same as lez-programs.
+`Cargo.lock` and `rust-toolchain.toml` (Rust 1.94.0) come from lez-programs, as do the lints. `lee_core` comes from git tag `v0.4.1` (lez-programs is on `v0.4.0-rc6`, whose guest API is the same).
 
 ## Run it on a chain
 
-[`payroll.sh`](payroll.sh) drives it with **spel's private calls** (spel branch `feat/private-calls`), one spel command per step. It needs spel built at `../../../spel` and [`lez-devtools`](../../lez-devtools/README.md) for the local-chain helpers; the IDL is `payroll-idl.json` (`spel generate-idl core --message Message --state PayrollState`).
+[`payroll.sh`](payroll.sh) drives it with **spel's private calls** (spel v0.8.0, on the local branch `lez-v0.4.1` that pins LEZ v0.4.1), one spel command per step. It needs spel built at `../../../spel` and [`lez-devtools`](../../lez-devtools/README.md) for the local-chain helpers; the IDL is `payroll-idl.json` (`spel generate-idl core --message Message --state PayrollState`).
 
 ```bash
 export LEE_WALLET_HOME_DIR=… LEE_WALLET_PASSWORD=… RISC0_DEV_MODE=1
 export PROGRAM_PAYROLL=$(spel deploy target/riscv-guest/…/payroll.bin --fee-payer <funded public account>)
 ./payroll.sh treasury        # spel pda account:seat --owner seat --register --label treasury
 ./payroll.sh fund 1000000    # spel transfer --from seat --to treasury
-./payroll.sh open 60000      # spel send --root seat -- open --treasury treasury --period-ms 60000
+./payroll.sh open 60000      # spel send --root seat --signer seat -- open --treasury treasury --period-ms 60000
 ./payroll.sh set-employee emp1 1234
 ./payroll.sh accrue          # up to the chain's current period
-./payroll.sh pay emp1        # spel send --root seat --seal emp1 -- pay --employee emp1
-./payroll.sh withdraw 500000 # spel send --root seat --actor seat@native -- withdraw --amount 500000
+./payroll.sh pay emp1        # spel send --root seat --signer seat --seal emp1 -- pay --employee emp1
+./payroll.sh withdraw 500000 # spel send --root seat --signer seat --actor seat@native -- withdraw --amount 500000
 ./payroll.sh show
 ./payroll.sh audit 1234
 ```
 
-Each `send` names only the seat: spel finds the treasury from the wallet's simulation (`+ (treasury …) reached in simulation, private`) and prints the equivalent fully declared command. The seat's own balance is declared for `withdraw`, since an async credit isn't found by simulation.
+Each `send` names only the seat, and signs for it (`--signer seat`: since spel v0.8.0 only a signer authorizes, a private root included, and the seat checks it is authorized). spel finds the treasury from the wallet's simulation (`+ (treasury …) reached in simulation, private`) and prints the equivalent fully declared command. The seat's own balance is declared for `withdraw`, since an async credit isn't found by simulation.
+
+**Tested again 2026-12-01** on LEZ v0.4.1 with spel's `lez-v0.4.1` branch: one employee (1,234 per period), fund 1,000,000, accrue, `pay emp1` (the credit pending from a blinded alias; collected with `wallet pending receive --position <n> --fee-payer Private/<seat>`, since v0.4.1's `pending receive` takes the message's position), `withdraw 997000` (998,766 was free), then `withdraw 500000` refused in simulation ("exceeds the 1766 nobody is owed", exit 2). `audit` found none of the amounts in the run's blocks.
 
 **Tested 2026-11-20** on a fresh local chain (`RISC0_DEV_MODE=1 just run-sequencer-standalone`), one wallet with private accounts `seat`, `emp1`, `emp2`, funded from the genesis private account (`lez-devtools import-genesis-private`, `wallet pending receive`, `spel transfer`):
 - open, two employees (1,234 and 2,500 per period), fund 1,000,000, accrue one period;

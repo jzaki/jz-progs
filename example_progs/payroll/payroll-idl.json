@@ -66,9 +66,9 @@
       ]
     }
   ],
-  "state": {
-    "defined": "PayrollState"
-  },
+  "state_types": [
+    "PayrollState"
+  ],
   "types": [
     {
       "name": "Employee",

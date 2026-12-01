@@ -21,7 +21,7 @@ pub(crate) fn create(
     threshold: u8,
 ) -> Response {
     assert!(
-        input.is_authorized,
+        input.is_authorized(),
         "a vault must be this program's PDA of its create key"
     );
     let public = AccountId::for_public_pda(

@@ -82,7 +82,8 @@ mod tests {
         let transition = native_token::handle_message(&ReceiveInput {
             receiver: Actor::native_balance(TREASURY),
             from: Some(payroll(TREASURY)),
-            is_authorized: true,
+            // The seed grants exactly the actor it addresses: the treasury's native balance.
+            grants: [Actor::native_balance(TREASURY)].into(),
             pre_state: native_token::encode_balance(1_000),
             message: borsh::to_vec(&native_token::Message::Transfer {
                 to: ALICE,

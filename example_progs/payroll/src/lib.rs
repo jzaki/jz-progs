@@ -89,7 +89,7 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
     }
     if input.from_own_program() {
         assert!(
-            input.is_authorized,
+            input.is_authorized(),
             "the treasury acts only on its seat's seed grant"
         );
         let message: Internal =
@@ -105,7 +105,7 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
         };
     }
     assert!(
-        input.is_authorized && input.from.is_none(),
+        input.is_authorized() && input.from.is_none(),
         "only the seat's owner calls, by a transaction they sign"
     );
     let message: Message = borsh::from_slice(&input.message).expect("payroll message must decode");
