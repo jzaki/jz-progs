@@ -118,7 +118,7 @@ mod tests {
         ReceiveInput {
             receiver: Actor::new(ACCOUNT, PROGRAM),
             from,
-            is_authorized: false,
+            grants: std::collections::BTreeSet::new(),
             pre_state: ActorState::from(pre.map(|pre| borsh::to_vec(pre).unwrap()).unwrap_or_default()),
             message,
         }

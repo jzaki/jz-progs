@@ -6,11 +6,12 @@ use lee_core::{
 // Admin seat: only the admin can initialise a PDA's shared state.
 //
 // A message sent straight to a PDA actor carries nothing to check: `from` is `None` and
-// `is_authorized` is false (admission evidence lets the PDA exist, it doesn't authorize it). So the
+// `is_authorized()` is false (admission evidence lets the PDA exist, it doesn't authorize it). So the
 // admin speaks through a *seat*: this program's actor on the admin's own account.
 //
-// - `Open { config }`, to the seat, by the admin. The admin signs, so the seat sees
-//   `is_authorized`; `from` is `None`, so it was the admin and not another program. The seat sends
+// - `Open { config }`, to the seat, by the admin. The admin signs for the seat (`:sign` on it), so
+//   the seat sees `is_authorized()`; `from` is `None`, so it was the admin and not another program.
+//   A signature authorizes only the actors it marks (LEZ v0.4.0 on). The seat sends
 //   `Init { config }` to the admin's PDA actor, granting the PDA's seed.
 // - `Init { config }`, to the PDA actor, from a seat. The engine fills in `from`, so it can't be
 //   forged. The PDA accepts it only from an actor of this same program (code that did the check
@@ -22,7 +23,8 @@ use lee_core::{
 // **The seed grant.** The seat's message to the PDA carries the PDA's seed
 // (`SyncMessage::with_pda_seeds`). A seed this program grants for an address it derives admits that
 // address, so the PDA needs no `PublicAccountEvidence` in the transaction, even before it's on
-// chain. It also marks the PDA `is_authorized` for that message. A transaction to `Open` only has to
+// chain. It also authorizes the PDA actor it addresses, and only that actor, for that message
+// (`is_authorized()`). A transaction to `Open` only has to
 // declare both actors: the seat (the root) and the PDA (in prog-tui, `pda:<admin>` in `actors`).
 //
 // prog-tui builds it as the guest `jz_admin_seat` (key u, or b for every file here).
@@ -42,7 +44,7 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
     match message {
         Message::Open { config } => {
             assert!(
-                input.is_authorized && input.from.is_none(),
+                input.is_authorized() && input.from.is_none(),
                 "only the account's owner opens, by a transaction they sign"
             );
             let admin = input.receiver.account_id;
