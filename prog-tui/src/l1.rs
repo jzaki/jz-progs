@@ -722,11 +722,12 @@ pub async fn stop(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// How a deposit names its LEZ recipient (its `metadata`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataForm {
-    /// `borsh(DepositMetadata { recipient: Identified(Key(pk)) })`, `01 00 ‖ pk`: what LEZ
-    /// v0.4.0-rc3's bridge (`bridge_core::deposit`) parses.
+    /// `borsh(DepositMetadata { recipient: Identified(Key(initial key)) })`, `01 00 ‖ initial
+    /// key` (the key's type byte, then its commitment): what LEZ v0.4.1's bridge
+    /// (`bridge_core::deposit`) parses.
     Key,
     /// The recipient's 32-byte account id, as the Logos Blockchain app's guide describes for the
-    /// LEZ testnet. LEZ v0.4.0-rc3's bridge rejects this form.
+    /// LEZ testnet. LEZ v0.4's bridge rejects this form.
     Account,
 }
 
@@ -741,7 +742,7 @@ impl MetadataForm {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Key => "key: evidence, 01 00 ‖ pk or 01 01 ‖ program ‖ seed (LEZ v0.4)",
+            Self::Key => "key: evidence, 01 00 ‖ initial key or 01 01 ‖ program ‖ seed (LEZ v0.4)",
             Self::Account => "account (the 32-byte account id)",
         }
     }
@@ -749,13 +750,13 @@ impl MetadataForm {
 
 /// The LEZ account a deposit credits, as entered. LEZ's bridge credits the account its metadata's
 /// evidence names (`PublicAccountEvidence`): a public key, or a PDA's program and seed. A bare id
-/// carries no evidence; the wallet supplies the pk of one it holds.
+/// carries no evidence; the wallet supplies the initial key of one it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LezRecipient {
     /// A base58 account id.
     Id(String),
-    /// A public key (hex), and the account id it gives.
-    Key { pk: String, id: String },
+    /// An initial key (33 bytes of hex), and the account id it gives.
+    Key { key: String, id: String },
     /// `pda:<program>/<seed>`: the PDA of `program` (base58) for `seed`, and its id.
     Pda { program: String, seed: [u8; 32], id: String },
 }
@@ -781,7 +782,7 @@ impl LezRecipient {
         }
         Ok(match jobs::Recipient::parse(text) {
             jobs::Recipient::Id(id) => Self::Id(id),
-            jobs::Recipient::Key { pk, id } => Self::Key { pk, id },
+            jobs::Recipient::Key { key, id } => Self::Key { key, id },
         })
     }
 
@@ -818,7 +819,7 @@ pub struct BridgeRequest {
 #[derive(Clone, Debug)]
 pub struct BridgeCall {
     pub request: BridgeRequest,
-    /// What names the LEZ account in the metadata, for the plan: `pk <hex>`, `PDA …`, or
+    /// What names the LEZ account in the metadata, for the plan: `initial key <hex>`, `PDA …`, or
     /// none for the `account` form.
     pub evidence: Option<String>,
     /// The deposit's metadata, hex.
@@ -874,13 +875,14 @@ fn is_hex32(text: &str) -> bool {
 }
 
 /// A deposit's metadata for a key-held LEZ account, as LEZ's bridge reads it
-/// (`bridge_core::DepositMetadata`): tag 1 (`Identified`), evidence tag 0 (`Key`), the public key.
-pub fn deposit_metadata(pk: &str) -> anyhow::Result<String> {
-    let pk = pk.trim().to_ascii_lowercase();
-    if !is_hex32(&pk) {
-        bail!("a LEZ public key is 32 bytes of hex, not {pk:?}");
+/// (`bridge_core::DepositMetadata`): tag 1 (`Identified`), evidence tag 0 (`Key`), then the
+/// account's initial key, a borsh `SigningKeyState` (type byte 0 for Schnorr, the commitment).
+pub fn deposit_metadata(initial_key: &str) -> anyhow::Result<String> {
+    let key = initial_key.trim().trim_start_matches("0x").to_ascii_lowercase();
+    if jobs::Recipient::parse(&key) == jobs::Recipient::Id(key.clone()) {
+        bail!("a LEZ initial key is 33 bytes of hex starting 00 (Schnorr), not {key:?}");
     }
-    Ok(format!("0100{pk}"))
+    Ok(format!("0100{key}"))
 }
 
 /// A deposit's metadata for a PDA: tag 1 (`Identified`), evidence tag 1 (`Pda`), the program's
@@ -902,12 +904,12 @@ pub fn account_metadata(account: &str) -> anyhow::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The `pk <hex>` line of `wallet account get --keys`.
-pub fn parse_pk(output: &str) -> Option<String> {
+/// The `initial key <hex>` line of `wallet account get --keys`.
+pub fn parse_initial_key(output: &str) -> Option<String> {
     output
         .lines()
-        .find_map(|line| line.trim().strip_prefix("pk "))
-        .map(|pk| pk.trim().to_ascii_lowercase())
+        .find_map(|line| line.trim().strip_prefix("initial key "))
+        .map(|key| key.trim().to_ascii_lowercase())
 }
 
 /// `wallet_get_notes`' `{"notes":[{"id","value"}],"tip"}` as `(id, value)` pairs.
@@ -961,8 +963,8 @@ pub async fn plan_bridge(ctx: &mut Ctx, request: BridgeRequest) -> anyhow::Resul
 
     let (evidence, metadata) = match (request.metadata, &request.to) {
         (MetadataForm::Account, to) => (None, account_metadata(to.id())?),
-        (MetadataForm::Key, LezRecipient::Key { pk, .. }) => {
-            (Some(format!("pk {pk}")), deposit_metadata(pk)?)
+        (MetadataForm::Key, LezRecipient::Key { key, .. }) => {
+            (Some(format!("initial key {key}")), deposit_metadata(key)?)
         }
         (MetadataForm::Key, LezRecipient::Pda { program, seed, .. }) => (
             Some(format!("PDA of {program}, seed 0x{}", crate::rpc::hex(seed))),
@@ -971,15 +973,15 @@ pub async fn plan_bridge(ctx: &mut Ctx, request: BridgeRequest) -> anyhow::Resul
         (MetadataForm::Key, LezRecipient::Id(id)) => {
             let keys = ctx.wallet(&["account", "get", "--keys", "-a", &format!("Public/{id}")]);
             let output = ctx.run_quiet("wallet account get --keys", keys).await;
-            let pk = output.ok().and_then(|output| parse_pk(&output.out)).ok_or_else(|| {
+            let key = output.ok().and_then(|output| parse_initial_key(&output.out)).ok_or_else(|| {
                 anyhow!(
                     "{} isn't a public account in this wallet, so its id alone can't name it: \
-                     enter its public key (64 hex) or pda:<program>/<seed> as `to`, or metadata \
+                     enter its initial key (66 hex) or pda:<program>/<seed> as `to`, or metadata \
                      `account` if this network's bridge takes a bare id",
                     jobs::short(id)
                 )
             })?;
-            (Some(format!("pk {pk}")), deposit_metadata(&pk)?)
+            (Some(format!("initial key {key}")), deposit_metadata(&key)?)
         }
     };
 
@@ -1846,11 +1848,12 @@ mod tests {
 
     #[test]
     fn parses_lez_recipients() {
-        let pk = "0f8dd67e32040669f1f1471a762bacc8bef3e124959b3503b3f4a3d6ca7dbe21";
-        let key_id = "2iLgotABUSD6YSHvcgDiAfXGZijRfrKTPx6RTScphkTQ";
+        // lee_core's `an_initial_key_gives_its_account_id`.
+        let key = format!("00{}", "07".repeat(32));
+        let key_id = "N2k68narJVM21VGmt8V6nM5o9E38ASXxAwvLZzt7XjE";
         assert_eq!(
-            LezRecipient::parse(pk).unwrap(),
-            LezRecipient::Key { pk: pk.into(), id: key_id.into() }
+            LezRecipient::parse(&key).unwrap(),
+            LezRecipient::Key { key: key.clone(), id: key_id.into() }
         );
         assert_eq!(
             LezRecipient::parse(&format!("Public/{key_id}")).unwrap(),
@@ -1875,12 +1878,17 @@ mod tests {
 
     #[test]
     fn builds_deposit_metadata_like_lezs_bridge() {
-        let pk = "1ea4a67bf2daadba6192c64a9324accb347050f1d4d29d8a28ceb3226bc85be4";
-        // bridge_core's test: [1, 0] ++ key bytes.
-        assert_eq!(deposit_metadata(pk).unwrap(), format!("0100{pk}"));
+        // bridge_core's test: Schnorr, commitment [3; 32], as [1, 0, 0] ++ the commitment.
+        let key = format!("00{}", "03".repeat(32));
+        let pk = key.as_str();
+        assert_eq!(deposit_metadata(pk).unwrap(), format!("010000{}", "03".repeat(32)));
         assert!(deposit_metadata("12").is_err());
-        assert_eq!(parse_pk(&format!("Balance 0, nonce 0\npk {pk}\n")).as_deref(), Some(pk));
-        assert_eq!(parse_pk("Balance 0"), None);
+        assert!(deposit_metadata(&"03".repeat(32)).is_err(), "a 32-byte pk isn't an initial key");
+        assert_eq!(
+            parse_initial_key(&format!("Balance 0, nonce 0\ninitial key {pk}\n")).as_deref(),
+            Some(pk)
+        );
+        assert_eq!(parse_initial_key("Balance 0"), None);
         // The account form: the base58 id's 32 bytes.
         let account = account_metadata("2bMvhBNWxGYjSHegycMBvNNL4eaKm3dDiBUUApHL8dPy").unwrap();
         assert_eq!(account.len(), 64);
@@ -1901,7 +1909,7 @@ mod tests {
                 max_fee: 50_000,
                 metadata: MetadataForm::Key,
             },
-            evidence: Some(format!("pk {pk}")),
+            evidence: Some(format!("initial key {pk}")),
             metadata: deposit_metadata(pk).unwrap(),
             note: None,
         };

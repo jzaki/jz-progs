@@ -798,7 +798,7 @@ impl App {
             self.push_log("✗ spel isn't built yet (key b)".to_owned());
         } else {
             self.push_log(format!(
-                "✗ no spel: check out its refactor/lez-v0.4.x branch at {} or put it on PATH",
+                "✗ no spel: check out its lez-v0.4.1 branch (spel v0.8.0 on LEZ v0.4.1) at {} or put it on PATH",
                 SPEL.checkout().display()
             ));
         }
@@ -1120,7 +1120,7 @@ impl App {
             options.push((label, PickAction::BridgeTo(to)));
         }
         options.push((
-            "another account: its public key (64 hex), pda:<program>/<seed>, or id".to_owned(),
+            "another account: its initial key (66 hex), pda:<program>/<seed>, or id".to_owned(),
             PickAction::BridgeTo(String::new()),
         ));
         let selected = accounts
@@ -1188,7 +1188,7 @@ impl App {
             "Bridge L1 → LEZ (L1 module channel_deposit_with_notes)".to_owned(),
             vec![
                 (
-                    "to\nthe LEZ account credited: a wallet account's id, a public key (64 hex), or pda:<program>/<seed>".to_owned(),
+                    "to\nthe LEZ account credited: a wallet account's id, an initial key (66 hex), or pda:<program>/<seed>".to_owned(),
                     to,
                 ),
                 ("amount".to_owned(), String::new()),
@@ -1198,7 +1198,7 @@ impl App {
                     self.bridge_channel().unwrap_or_default(),
                 ),
                 ("max fee\nper transaction; a transfer paid about 10,000 on the devnet".to_owned(), "50000".to_owned()),
-                ("metadata\nkey: 01 00 ‖ pk (LEZ v0.4) · account: the 32-byte account id".to_owned(), "key".to_owned()),
+                ("metadata\nkey: 01 00 ‖ initial key (LEZ v0.4) · account: the 32-byte account id".to_owned(), "key".to_owned()),
             ],
             FormAction::Bridge,
         )
@@ -1464,7 +1464,7 @@ impl App {
             "Native token transfer → wallet auth-transfer send".to_owned(),
             vec![
                 ("from".to_owned(), payer),
-                ("to\nan account id, or a new account's public key (64 hex)".to_owned(), to),
+                ("to\nan account id, or a new account's initial key (66 hex)".to_owned(), to),
                 ("amount".to_owned(), "1000".to_owned()),
             ],
             FormAction::Transfer,
@@ -1730,7 +1730,7 @@ impl App {
                     return;
                 };
                 if let jobs::Recipient::Key { id, .. } = &to {
-                    self.push_log(format!("to: that pk's account is Public/{id}"));
+                    self.push_log(format!("to: that initial key's account is Public/{id}"));
                 }
                 self.spawn_job("transfer", move |mut ctx| async move {
                     jobs::transfer(&mut ctx, &from, &to, amount).await
@@ -1778,7 +1778,7 @@ impl App {
                 let to = match l1::LezRecipient::parse(&values[0]) {
                     Ok(to) if !to.id().is_empty() => self.with_watched_evidence(to),
                     Ok(_) => {
-                        self.push_log("✗ to: which LEZ account? An id, a public key or pda:<program>/<seed>".to_owned());
+                        self.push_log("✗ to: which LEZ account? An id, an initial key or pda:<program>/<seed>".to_owned());
                         self.modal = Modal::Form(form);
                         return;
                     }
@@ -2070,7 +2070,7 @@ fn send_form(
         "auto".to_owned(),
     ));
     fields.push((
-        "actors\noptional, comma-separated: more actors to declare (account@program, pda:<seed>, pk:<hex>)".to_owned(),
+        "actors\noptional, comma-separated: more actors to declare (account@program, pda:<seed>, ik:<hex>)".to_owned(),
         String::new(),
     ));
     fields.push((
@@ -2211,10 +2211,10 @@ mod tests {
 
         let hello = method("Vec<u8>", &[("#0", "Vec<u8>")]);
         let request =
-            call_request("PAY", "PROG", &hello, true, &values(&["pda:SEED", "Hi", "y", "X@P, pk:ab", "0x01"])).unwrap();
+            call_request("PAY", "PROG", &hello, true, &values(&["pda:SEED", "Hi", "y", "X@P, ik:ab", "0x01"])).unwrap();
         assert_eq!(request.sign, Some(true));
         assert_eq!(request.method, None);
-        assert_eq!(request.actors, ["X@P", "pk:ab"]);
+        assert_eq!(request.actors, ["X@P", "ik:ab"]);
         assert_eq!(request.pda_seeds, ["0x01"]);
         assert_eq!(request.values, ["#0=Hi"]);
 

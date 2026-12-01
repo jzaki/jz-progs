@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn parses_new_account() {
-        let output = "Generated new account with account_id Public/5QBN968ZNHs7yh8usxr1Rbx1AAMtqyZ8wK2FdVk2EuHX at path /0\nWith pk 16…";
+        let output = "Generated new account with account_id Public/5QBN968ZNHs7yh8usxr1Rbx1AAMtqyZ8wK2FdVk2EuHX at path /0\nWith initial key 0016…";
         assert_eq!(
             parse_new_account(output).as_deref(),
             Some("5QBN968ZNHs7yh8usxr1Rbx1AAMtqyZ8wK2FdVk2EuHX")

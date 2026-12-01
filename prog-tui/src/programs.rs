@@ -86,6 +86,11 @@ impl Programs {
         let mut programs: Vec<Program> = workspace_methods(&manifest)
             .into_iter()
             .filter_map(|name| {
+                // A program has a core crate (its messages and state); `integration_tests` has
+                // methods too, but they're its test guests.
+                if !self.dir.join("programs").join(&name).join("core").is_dir() {
+                    return None;
+                }
                 let methods_dir = self.dir.join("programs").join(&name).join("methods");
                 let methods = package_name(&fs::read_to_string(methods_dir.join("Cargo.toml")).ok()?)?;
                 let guest_manifest = fs::read_to_string(methods_dir.join("guest/Cargo.toml")).ok()?;

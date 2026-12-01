@@ -55,13 +55,13 @@ It uses three checkouts next to `jz-progs`. Press `L` to point it at others; the
 | **lez-programs** | `../../lez-programs` | The programs it builds and deploys, their spel IDLs (`artifacts/<program>-idl.json`), and the `jz/` package your guests build in |
 | **spel** | `../../spel`, or `spel` on `PATH` | Deploying lez-programs' programs (`spel deploy`), calls (`spel send`) to lez-programs' programs and to your guests, your guests' IDLs (`spel generate-idl`), and reading state (`spel inspect`) |
 
-Keep LEZ at the tag lez-programs pins (`v0.4.0-rc3` today), and spel on its `refactor/lez-v0.4.x` branch, which pins the same tag. A mismatch shows up as a sequencer that refuses transactions it can't decode.
+Keep LEZ at `v0.4.1` and spel on its local `lez-v0.4.1` branch: spel v0.8.0 with its LEZ pins moved from `v0.4.0-rc6` to `v0.4.1`, and its multi-wallet transaction files carrying the zone. Since v0.4.1 every public signature is bound to the chain's zone, so a spel linking an older LEZ signs transactions the sequencer refuses. lez-programs stays on its `refactor/lez-v0.4.x` branch, on `v0.4.0-rc6`: its guests run on a v0.4.1 chain, whose guest API is the same.
 
 **Your own guests are called with spel too**, when their message is an `enum Message`: `b` generates a spel IDL for each. Every guest in `example_progs` has one.
 
-**A guest spel can't describe falls back to [`lez-call`](https://github.com/jzaki/lez-prog-call)** (a checkout at `../../lez-prog-call`, or on `PATH`), planned by [`lez-dryrun`](../lez-dryrun/README.md) (in `jz-progs/lez-dryrun`). Sending those needs a wallet with the `program call` subcommand. That subcommand arrived with LEZ PR #989, after v0.4.0-rc3, so at that tag such a call can be planned but not sent. [LEZCALL.md](../LEZCALL.md) is their design.
+**A guest spel can't describe falls back to [`lez-call`](https://github.com/jzaki/lez-prog-call)** (a checkout at `../../lez-prog-call`, or on `PATH`), planned by [`lez-dryrun`](../lez-dryrun/README.md) (in `jz-progs/lez-dryrun`) and sent with the wallet's `program call`. [LEZCALL.md](../LEZCALL.md) is their design.
 
-`b` builds all of these. Everything else must already be installed: the RISC Zero toolchain, `just`, `make`, and LEZ's build dependencies. Guests build with the local RISC Zero toolchain through their methods crates, with no Docker. prog-tui doesn't use `nix develop`; start it from inside that shell if you build that way.
+`b` builds all of these. Everything else must already be installed: the RISC Zero toolchain (r0vm 3.1: `rzup install r0vm 3.1.0`, since LEZ links risc0-zkvm 3.1), `just`, `make`, and LEZ's build dependencies. Guests build with the local RISC Zero toolchain through their methods crates, with no Docker. prog-tui doesn't use `nix develop`; start it from inside that shell if you build that way.
 
 **Press `W` on a fresh start.** It runs the whole walkthrough as a checklist:
 
@@ -84,7 +84,7 @@ Keep LEZ at the tag lez-programs pins (`v0.4.0-rc3` today), and spel on its `ref
 - **Programs:** three lists.
   - *Guests:* lez-programs' programs (`(lez-programs)`; `not built` until `b`), then your built guests (`(example_progs)`).
   - *Deployed:* the programs deployed from here. Crossed out means no longer on chain, after a reset.
-  - *Built-in:* read-only. The native token and program loader (both run by the engine), and the guests in LEZ's `lez/programs/` (clock, fee, bridge and so on). Those guests are dimmed when the current chain didn't deploy them, which on the dev chain is all but `clock`, `fee`, `bridge` and `sequencer_stake`. Select one to see its full address and where it comes from. Their names also label the actor states in the Account pane.
+  - *Built-in:* read-only. The native token and program loader (both run by the engine), and LEZ's system programs in `lez/programs/`: `system_upgrader` at a fixed address, and clock, fee, bridge and sequencer_stake at its PDAs for their names. Those guests are dimmed when the current chain didn't deploy them. Select one to see its full address and where it comes from. Their names also label the actor states in the Account pane.
 - **Log:** each command and its output. The full output of every job is in `.state/logs/`.
 
 ## Keys
@@ -144,15 +144,15 @@ logosctl 1.0.0's daemon has segfaulted (in `libQt6RemoteObjects`) while calls to
 1. Pick the LEZ account: the wallet's public accounts on this network, `ACCOUNT` (key `A` on the LEZ view) selected first; then the watched accounts; then "another account", to type one in. A private account can't receive a deposit this way.
 2. Fill in the form:
    - `to`: the LEZ account credited. LEZ's bridge credits the account the deposit's evidence names, not a bare id, so `to` takes:
-     - a wallet account's id: the wallet gives its pk;
-     - a public key, 64 hex (from `wallet account get --keys` on the recipient's side): any public account, new or used, in any wallet;
+     - a wallet account's id: the wallet gives its initial key;
+     - an initial key, 66 hex (the `initial key` line of `wallet account get --keys` on the recipient's side): any public account, new or used, in any wallet;
      - `pda:<program>/<seed>`, the seed `0x` + 64 hex or a base58 id: a program's PDA. A watched PDA that a call made is prefilled this way, from lez-dryrun's plan;
      - any other id: only with metadata `account`.
    - `amount`.
    - `from (L1)`: the address that pays the deposited note, the fees, and takes the change. It defaults to the wallet holding the most (`PoWClaim`, where mining rewards land).
    - `channel`: the network's `channel_id` in `networks.json`, else what its sequencer reports.
    - `max fee`: per transaction, default 50,000. A transfer paid about 10,000 on the devnet.
-   - `metadata`: how the deposit names its recipient. `key` (the default) is the evidence form, LEZ v0.4.0-rc3's `bridge_core::DepositMetadata { recipient: Identified(evidence) }`: `01 00 ‖ pk` for a key, `01 01 ‖ program ‖ seed` for a PDA. `account` is the account id's 32 bytes, as the Logos Blockchain app's bridging guide describes for the LEZ testnet; LEZ v0.4.0-rc3's bridge rejects that form. Which one a network takes depends on its LEZ version.
+   - `metadata`: how the deposit names its recipient. `key` (the default) is the evidence form, LEZ v0.4.1's `bridge_core::DepositMetadata { recipient: Identified(evidence) }`: `01 00 ‖ initial key` for a key (the key's type byte, `00` for Schnorr, then its commitment), `01 01 ‖ program ‖ seed` for a PDA. `account` is the account id's 32 bytes, as the Logos Blockchain app's bridging guide describes for the LEZ testnet; LEZ v0.4's bridge rejects that form. Which one a network takes depends on its LEZ version.
 3. The plan shows the notes, the LEZ balance, the channel check, and the steps with their exact commands. Enter sends:
    1. When `from` has no note of exactly `amount`, a transfer from `from` to itself splits one off (`wallet_transfer_funds`, fee paid), and the job waits for it to land in a block.
    2. The deposit spends that note, with `from` paying the fee from its other notes and taking the change:
@@ -227,7 +227,7 @@ Every guest with a spel IDL is called this way: lez-programs' programs, from the
   | `Option<T>` | empty or `none` for none, or a `T` |
   | `Vec<T>` | comma-separated |
   | a defined type | a variant name, or a JSON object |
-- **`signers`:** comma-separated accounts that authorize. Each signs for all its actors in the call. spel never works this out, so it starts as `ACCOUNT`; the program's doc comments say who must sign.
+- **`signers`:** comma-separated accounts that authorize. Each signs for all its declared actors in the call (spel's `--signer ACCOUNT`); `account@program` signs for that one actor only. A signature authorizes only the root call's actors: a program passes authority on only with explicit grants. spel never works out signers, so it starts as `ACCOUNT`; the program's doc comments say who must sign.
 - **`actors`** (optional, comma-separated): actors spel can't see from the fields. spel declares the root, these, one actor on the program per account field, and one per signer. Besides `account@program`, prog-tui takes two shorthands:
   - `pda:<account>`: this program's PDA seeded by that account's id (`AccountId::for_public_pda`), as admin_seat's PDA and simple_token's treasury are;
   - `clock`: the clock's actor, which a program that reads the clock sends to (clock_gate).
@@ -249,7 +249,7 @@ For example, to create a token as the walkthrough does:
    - `holding` = `ACCOUNT`;
    - `signers` = `usdc, ACCOUNT`.
 
-lez-programs' [token runbook](https://github.com/logos-blockchain/lez-programs/blob/main/docs/token/README.md) has the rest of the token program's messages. Your guests, each checked on a local chain at v0.4.0-rc3:
+lez-programs' [token runbook](https://github.com/logos-blockchain/lez-programs/blob/main/docs/token/README.md) has the rest of the token program's messages. Your guests, each checked on a local chain at v0.4.1:
 
 | Guest · message | `to` | `signers` | `actors` |
 |---|---|---|---|
@@ -280,11 +280,9 @@ For a guest with no spel IDL: one whose message isn't an `enum Message` (a bare 
   | `[u8; N]` | hex |
   | anything else | the hex of its Borsh encoding |
 - **`sign`:** `auto` (the dry run finds out), `y` or `n`.
-- **`actors`, `pda seeds`** (optional, comma-separated): actors to declare yourself (`account@program`, `pda:<seed>`, `pk:<hex>`), and seeds to try for a PDA that isn't on chain yet. Usually not needed.
+- **`actors`, `pda seeds`** (optional, comma-separated): actors to declare yourself (`account@program`, `pda:<seed>`, `ik:<hex>` for a new account by its initial key), and seeds to try for a PDA that isn't on chain yet. Usually not needed.
 
 **Enter plans the call.** `lez-call` encodes the message, and `lez-dryrun` runs the call through the engine locally, against the chain's state, and adds what each run finds missing: an actor a message reaches (declared), a receiver that panics unsigned (signs, if the wallet holds its key), an account that isn't on chain (key or PDA evidence; it tries the source's seed constants and every account id in the call). A pane shows the plan: each actor and why it's there, the states it changes, and the same call as an explicit `wallet program call …` line. The pane ends with the wallet's own `--dry-run` of that line: the fee at the head of the chain and whether the signed transaction would apply or revert (a revert is flagged, and still charges the fee). A call that would fail shows the guest's panic, and nothing is sent.
-
-**Without `program call`** (LEZ v0.4.0-rc3), the plan still shows, and the pane says the call can't be sent with this wallet.
 
 **Enter again sends it**, with that `wallet program call …` line, which waits for the transaction. prog-tui then checks each state the plan changes against the chain. The log shows `✓` per state. A call that doesn't match was reverted (it is still included and charged); the log then shows the reason from the sequencer's log, for a sequencer prog-tui started. A PDA the call declares appears in the Accounts pane as `◇ … [PDA of <program>]`.
 
@@ -295,7 +293,7 @@ For example, a guest like admin_seat without its seed grant: the plan signs for 
 Put a guest's source in `jz-progs/example_progs/<name>.rs`, as a single file. Then press `u` and give its path, relative to `example_progs`: prog-tui builds and deploys it as `jz_<name>`.
 
 - **How it builds:** prog-tui keeps a small guest package in the lez-programs checkout, `lez-programs/jz/`, written from [`templates/jz/`](templates/jz). It symlinks each file into `jz/methods/guest/src/bin/jz_<name>.rs` and builds the package with `cargo build --release --manifest-path jz/methods/Cargo.toml --target-dir target`, run in lez-programs. So it uses lez-programs' toolchain and build cache, and the `.bin` lands in `$JZ_BIN`.
-- **What it can use:** the package's dependencies: `lee_core` and `clock_core` at LEZ v0.4.0-rc3, `borsh` and `risc0-zkvm`. To add one, edit the template; prog-tui rewrites the package's files from it on the next build.
+- **What it can use:** the package's dependencies: `lee_core` and `clock_core` at LEZ v0.4.1, `borsh` and `risc0-zkvm` 3.1. To add one, edit the template; prog-tui rewrites the package's files from it on the next build.
 - **All or nothing:** the package builds every guest at once, so one that doesn't compile stops the others. `b` logs that and carries on with the rest of the build (so `W` still runs); `u` fails.
 - **For spel to call it:** its message type must be an `enum Message` (spel's IDLs describe an enum; a struct or a bare type gets no IDL, and falls back to `lez-call`). Name the variants' fields (`Hello { greeting: String }`, not `Hello(String)`), since they become spel's flags (`--greeting`), and use `String` for text: spel types a `Vec<u8>` as a list of decimal bytes. The entrypoint can still be `raw`, as clock_gate's is: spel only reads the enum.
 - **Its state, decoded:** when the source declares exactly one type named `State` or ending in `State` (a struct, an enum, or an alias such as clock_gate's `type GateState = Timestamps;`), the IDL describes it, so spel shows the state decoded rather than as a byte count.
@@ -311,8 +309,8 @@ Put a guest's source in `jz-progs/example_progs/<name>.rs`, as a single file. Th
 - **Checked by balances:** the wallet says "included in block" even when a transfer reverts. So prog-tui reads both balances before and after, and gives the credit up to a minute to land, because it's an asynchronous message.
   - When it lands, the log says `✓ moved 1000 … (fee …)`.
   - When nothing is credited, it says the transfer reverted, and shows the reason from the sequencer's log.
-- **Refused before sending:** a sender outside the wallet; a sender holding less than the amount plus the fee reserve, which the sequencer checks at submission (the execution gas limit × the base fee, plus the bytes × the storage fee: about 16 million at the wallet's default gas limit, so a freshly funded account needs more than that); and a recipient given by id that isn't on chain and isn't in the wallet. The wallet can only vouch for an unused account it holds the key for, or whose public key it's given.
-- **A new account by its public key:** enter the recipient's pk as `to`: 64 hex characters, optionally `0x`, as `wallet account get --keys` prints it. prog-tui derives the account id (`SHA-256("/LEE/v0.3/AccountId/Public/…" ‖ pk)`), logs it, checks balances against it, and sends with `--to-pk <pk>` instead of `--to`. This is how to fund an account that has never been used and lives in someone else's wallet.
+- **Refused before sending:** a sender outside the wallet; a sender holding less than the amount plus the fee reserve, which the sequencer checks at submission (the execution gas limit × the base fee, plus the bytes × the storage fee: about 16 million at the wallet's default gas limit, so a freshly funded account needs more than that); and a recipient given by id that isn't on chain and isn't in the wallet. The wallet can only vouch for an unused account it holds the key for, or whose initial key it's given.
+- **A new account by its initial key:** enter the recipient's initial key as `to`: 66 hex characters, optionally `0x`, as `wallet account get --keys` prints it after `initial key` (a key-type byte, `00` for Schnorr, then the key's commitment). A public account's key rotates with every nonce, and its id stays the one its first key gives. prog-tui derives that id (`SHA-256(PUBLIC_PREFIX ‖ SHA-256(SCHNORR_PREFIX ‖ commitment))`), logs it, checks balances against it, and sends with `--to-initial-key <key>` instead of `--to`. This is how to fund an account that has never been used and lives in someone else's wallet.
 
 ## The sequencer
 
@@ -361,7 +359,7 @@ source jz-progs/prog-tui/.state/env.sh
 "$SPEL" --idl "$PROGRAMS_DIR/jz/idl/jz_hello_world.json" --program "$PROGRAM_JZ_HELLO_WORLD" --fee-payer "$PAYER" \
   send --root "$ACCOUNT" --signer "$ACCOUNT" -- hello --greeting 'Hola mundo!'
 "$SPEL" --idl "$PROGRAMS_DIR/jz/idl/jz_clock_gate.json" --program "$PROGRAM_JZ_CLOCK_GATE" --fee-payer "$PAYER" \
-  send --root "$ACCOUNT" --actor 4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT@2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z -- set
+  send --root "$ACCOUNT" --actor 4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT@7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2 -- set
 ```
 
 The `--actor` there is the clock's actor, which prog-tui's `clock` shorthand stands for. Outside prog-tui there's no `pda:` shorthand: give the PDA's id, as the plan pane's `spel …` line does.

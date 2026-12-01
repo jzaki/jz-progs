@@ -27,8 +27,9 @@ pub const LEZ_DRYRUN: Tool = Tool {
     build_args: &[],
 };
 
-/// `../spel`, next to jz-progs, on the branch that targets lez-programs' LEZ
-/// (`refactor/lez-v0.4.x`). Only its CLI is built.
+/// `../spel`, next to jz-progs, on the branch that targets LEZ v0.4.1 (`lez-v0.4.1`: spel v0.8.0
+/// with its LEZ pins moved from v0.4.0-rc6, whose signatures a v0.4.1 chain refuses). Only its CLI
+/// is built.
 pub const SPEL: Tool = Tool {
     name: "spel",
     dir: "../../spel",

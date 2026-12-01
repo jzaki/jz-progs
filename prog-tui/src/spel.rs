@@ -1,5 +1,6 @@
-//! Calls to lez-programs' programs through `spel` (github.com/logos-co/spel, branch
-//! `refactor/lez-v0.4.x`), from their spel IDLs (v2, `artifacts/<program>-idl.json`).
+//! Calls to lez-programs' programs through `spel` (github.com/logos-co/spel v0.8.0, on a local
+//! branch `lez-v0.4.1` that pins LEZ v0.4.1), from their spel IDLs (v2,
+//! `artifacts/<program>-idl.json`).
 //!
 //! Their guests decode the message themselves (`actor_entrypoint!(raw …)`), so `lez-call` can't
 //! read their messages from source; the IDL has them. `spel send` encodes the message, simulates
