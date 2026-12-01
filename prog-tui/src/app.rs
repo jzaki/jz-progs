@@ -1225,18 +1225,27 @@ impl App {
                 self.selected_l1_wallet = self.selected_l1_wallet.saturating_sub(1);
             }
             KeyCode::Char('s') => {
-                if self.l1.running() {
+                // Stops only a node that runs. A daemon started elsewhere with the module not
+                // loaded, or a node not started or that shut itself down, is started (on):
+                // `l1::start` skips whatever already runs.
+                let node_runs = self.l1.node_log.as_ref().is_none_or(l1::NodeLog::started);
+                if self.l1.running() && self.l1.module_loaded() && node_runs {
                     self.modal = Modal::Confirm(
                         "Stop the L1 node and the logosctl daemon? (`blockchain_module stop`, then `logosctl daemon stop`) y/n".to_owned(),
                         Confirmed::L1Stop,
                     );
                 } else {
                     let config = self.l1_config();
+                    // A 0.4.0 config mines on boot itself (`pow.mining.start_on_boot`).
+                    let on_boot = config
+                        .as_ref()
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .is_some_and(|text| l1::config_has_start_on_boot(&text));
                     let idle = self.busy.is_none();
                     self.spawn_job("start L1 node", move |mut ctx| async move {
                         l1::start(&mut ctx, config).await
                     });
-                    if idle && self.saved.l1_mine_after_start {
+                    if idle && !on_boot && self.saved.l1_mine_after_start {
                         self.l1_mine_pending = true;
                         self.push_log("mining starts once the node is Online (p turns that off)".to_owned());
                     }
@@ -1331,6 +1340,19 @@ impl App {
             None => l1::PowSettings::default(),
         };
         let names = l1::names_beside(Some(&config));
+        // A 0.4.0 config starts mining on boot itself; a 0.3.x one needs prog-tui to.
+        let on_boot = std::fs::read_to_string(&config).is_ok_and(|text| l1::config_has_start_on_boot(&text));
+        let mining_field = if on_boot {
+            (
+                "start on boot\nyes: the node starts mining each time it goes Online (pow.mining.start_on_boot)".to_owned(),
+                if current.start_on_boot == Some(true) { "yes" } else { "no" }.to_owned(),
+            )
+        } else {
+            (
+                "mine after start\nyes: once a node s started is Online, prog-tui starts mining (a 0.3.x node doesn't resume mining by itself)".to_owned(),
+                if self.saved.l1_mine_after_start { "yes" } else { "no" }.to_owned(),
+            )
+        };
         let suggestion = self.funded_l1_wallet().map(|hex| {
             format!(" (e.g. {}=1000000)", names.get(&hex).cloned().unwrap_or(hex))
         });
@@ -1353,10 +1375,7 @@ impl App {
                     ),
                     current.targets_text(&names),
                 ),
-                (
-                    "mine after start\nyes: once a node s started is Online, prog-tui starts mining (no node resumes mining by itself)".to_owned(),
-                    if self.saved.l1_mine_after_start { "yes" } else { "no" }.to_owned(),
-                ),
+                mining_field,
             ],
             FormAction::PowSettings,
         ));
@@ -1819,24 +1838,28 @@ impl App {
                 });
             }
             FormAction::PowSettings => {
-                let mine = match values[4].to_ascii_lowercase().as_str() {
-                    "yes" | "y" | "on" | "true" => true,
-                    "no" | "n" | "off" | "false" | "" => false,
-                    other => {
-                        self.push_log(format!("✗ mine after start: yes or no, not {other:?}"));
-                        self.modal = Modal::Form(form);
-                        return;
-                    }
-                };
                 let Some(config) = self.l1_config() else {
                     self.push_log("✗ no L1 config: C sets it".to_owned());
                     return;
+                };
+                let on_boot =
+                    std::fs::read_to_string(&config).is_ok_and(|text| l1::config_has_start_on_boot(&text));
+                let what = if on_boot { "start on boot" } else { "mine after start" };
+                let mine = match l1::parse_yes_no(what, &values[4]) {
+                    Ok(mine) => mine,
+                    Err(error) => {
+                        self.push_log(format!("✗ {error}"));
+                        self.modal = Modal::Form(form);
+                        return;
+                    }
                 };
                 let request = l1::PowForm {
                     threads: values[0].clone(),
                     tickets: values[1].clone(),
                     tick: values[2].clone(),
                     targets: values[3].clone(),
+                    // On a 0.4.0 config the field is the config's own `start_on_boot`.
+                    start_on_boot: on_boot.then(|| values[4].clone()),
                 };
                 // The node's wallet keys, when it's Online to say.
                 let known: Option<Vec<String>> = self
@@ -1853,7 +1876,7 @@ impl App {
                         return;
                     }
                 };
-                if mine != self.saved.l1_mine_after_start {
+                if !on_boot && mine != self.saved.l1_mine_after_start {
                     self.saved.l1_mine_after_start = mine;
                     self.save();
                     self.push_log(format!(

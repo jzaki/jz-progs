@@ -122,7 +122,7 @@ Keep LEZ at `v0.4.1` and spel on its local `lez-v0.4.1` branch: spel v0.8.0 with
 
 | Key | Does |
 |---|---|
-| `s` | Start the node: the daemon (`logosctl daemon start --detach`, its output in `.state/…/logs/l1-daemon.log`), then `module load blockchain_module`, then `start <config> ""`, each only when it isn't running yet. When the daemon runs, `s` stops the node and the daemon instead, after asking |
+| `s` | Start the node: the daemon (`logosctl daemon start --detach`, its output in `.state/…/logs/l1-daemon.log`), then `module load blockchain_module`, then `start <config> ""`, each only when it isn't running yet. When the node runs, `s` stops the node and the daemon instead, after asking; a daemon started elsewhere with the module not loaded, or a node that isn't started or shut itself down, is started (on) |
 | `b` | Bridge L1 funds to a LEZ account (below) |
 | `t` | Transfer between L1 addresses (`wallet_transfer_funds`): `from` (prefilled with the selected wallet when it holds funds), `to` and `change` (hex, or a key name from the keystore such as `LeaderFunding`, any case), `amount`. The plan shows both balances and the command; Enter sends, then watches the balances for 3 minutes. The node's wallet tracks funds only for some keys (`PoWClaim`), so a transfer to an untracked key shows only as the sender's balance dropping. A note that a pending transaction already spends (an unconfirmed deposit) can't be spent again until that one lands or is dropped |
 | `m` / `a` | Switch mining / auto-claim on the running node (below) |
@@ -133,7 +133,7 @@ Keep LEZ at `v0.4.1` and spel on its local `lez-v0.4.1` branch: spel v0.8.0 with
 logosctl 1.0.0's daemon has segfaulted (in `libQt6RemoteObjects`) while calls to its node were pending and the node was still syncing after a start. So prog-tui keeps those calls few:
 
 - From the LEZ view it asks only `logosctl status` (for the tab's dot), never the node.
-- The node's phase comes from the daemon's log (`<session>/logs/daemon.log`), not from the node: a node that isn't `Online` yet answers no calls (each fails after the daemon's 20s timeout). After its initial block download it spends an hour in `ProlongedBootstrapPeriod`; the L1 view shows `mode Bootstrapping`, the phase and since when, the latest block's slot, and `online about HH:MM`, and asks the node nothing until the log says `Chain is now Online.` Wallets and balances appear then. A node restarted soon after stopping goes Online at once.
+- The node's phase comes from its logs, not from the node: the daemon's (`<session>/logs/daemon.log`) and the node's own hourly files (`tracing.logger.file.directory` in the config, else beside it). Module 0.4.0 logs every block it downloads through the daemon, whose log rotates at 10 MB, so its phase lines leave that log within minutes; the node's own log keeps them, and wins. a node that isn't `Online` yet answers no calls (each fails after the daemon's 20s timeout). After its initial block download it spends an hour in `ProlongedBootstrapPeriod`; the L1 view shows `mode Bootstrapping`, the phase and since when, the latest block's slot, and `online about HH:MM`, and asks the node nothing until the log says `Chain is now Online.` Wallets and balances appear then. A node restarted soon after stopping goes Online at once.
 - `s` checks the same log before starting: a node already started (still bootstrapping, say) isn't started twice, and one that shut itself down (its block download found no peer) is started again.
 - It never kills a logosctl client, not even one slow to answer, and each runs in a session of its own, so quitting prog-tui or its terminal doesn't reach it.
 
@@ -180,7 +180,8 @@ The node mines PoW tickets for blocks; a ticket pays a reward once claimed, in a
 | `tickets per block` | `pow.mining.max_tickets_per_block` | Search attempts in flight per block. Default 1 |
 | `claim every` | `pow.auto_claim.tick` | `10s` (default) or `5 slots` |
 | `claim targets` | `pow.auto_claim.targets` | `key=balance to reach`, comma-separated, e.g. `PoWClaim=1000000`; a key is a keystore name or hex. Empty: auto-claim stays off |
-| `mine after start` | prog-tui's own setting | `yes`: after `s` starts the node, prog-tui starts mining once the node is `Online` (and answers `pow_status`). Stopping mining with `m` before then cancels it |
+| `start on boot` | `pow.mining.start_on_boot` | A 0.4.0 config (blockchain module 0.4.0, testnet v0.4): `yes` has the node start mining each time it goes `Online` |
+| `mine after start` | prog-tui's own setting | Instead of `start on boot`, for a 0.3.x config: `yes`: after `s` starts the node, prog-tui starts mining once the node is `Online` (and answers `pow_status`). Stopping mining with `m` before then cancels it |
 
 The plan shows the section before and after, and the new YAML. Enter writes the file, keeping the old one as `<config>.bak`, and refuses if the file changed since the plan. Every claim target must be a key the node's wallet tracks (the L1 wallets pane), or the node refuses to start. So a new target needs the node `Online` to check it against `wallet_get_known_addresses`.
 
@@ -207,10 +208,13 @@ Running the node yourself, which is what `s` does:
 
 ```sh
 logosctl daemon start --detach
-logosctl package install ./blockchain_module-<version>.lgx
+logosctl catalog refresh
+logosctl package install blockchain_module --version 0.4.0 --yes   # testnet v0.4
 logosctl module load blockchain_module
 logosctl call blockchain_module start str:<user_config.yaml> str:   # empty: the deployment the module ships with
 ```
+
+**Testnet v0.4** (logos-docs' "Run a Blockchain node from the CLI", accurate for Testnet v0.4.0): the testnet moves to new rules at epoch 17, slot 5,100,000, on 7 December 2026 at 15:10 UTC, and a node on blockchain module `0.3.x` stops following the chain there. Module `0.4.0` upgrades an existing `user_config.yaml` on its first start (keeping the old file as `user_config.yaml.<version>.bak`) and syncs the chain again from the start into `state/db-v2`; keys and balances carry over. Its bootstrap peers (also in logos-node's `config/blockchain-peers.json`) are four nodes on `65.109.51.37`. A new config comes from `logosctl call blockchain_module generate_user_config '{"initial_peers": [...]}'`. The LEZ side of testnet v0.4 isn't published yet: logos-docs' Testnet endpoints page lists its LEZ RPC as TBD, so `networks.json` has no entry for it.
 
 ## Calling with spel
 
