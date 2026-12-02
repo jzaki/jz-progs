@@ -25,7 +25,7 @@ use crate::{
     lez_call::Seed,
     network::Network,
     programs::{Guest, Programs, ProgramsInfo, programs_info, relative, state_type},
-    rpc::{AccountView, Rpc, describe_bytes, unhex},
+    rpc::{AccountView, Receipt, Rpc, describe_bytes, unhex},
     sequencer::{self, SeqStatus, StopTarget},
     spel::{self, SpelCall},
     state::{Deployment, Origin},
@@ -1194,6 +1194,69 @@ pub async fn spel_plan(ctx: &mut Ctx, title: String, call: SpelCall) -> anyhow::
     Ok(())
 }
 
+/// What the wallet (and spel, through it) prints when it stops waiting for a sent transaction.
+const NOT_FOUND_IN_BLOCKS: &str = "Transaction not found in preconfigured amount of blocks";
+
+/// How long to keep asking for a receipt after the wallet stopped waiting.
+const LATE_RECEIPT_WAIT: Duration = Duration::from_mins(10);
+
+/// The hash of a transaction the wallet sent but stopped waiting for: `output` says it wasn't
+/// found within the blocks the wallet waits (`seq_tx_poll_max_blocks`), and names a 64-hex hash
+/// (`Submitted <hash>`, `Transaction hash is <hash>`, `❌ <hash> was not included`). The last one
+/// named, so a deploy's last transaction rather than its first.
+pub fn timed_out_tx(output: &str) -> Option<String> {
+    if !output.contains(NOT_FOUND_IN_BLOCKS) {
+        return None;
+    }
+    output
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|word| word.len() == 64)
+        .last()
+        .map(str::to_ascii_lowercase)
+}
+
+/// When the wallet stopped waiting, asks the sequencer for the transaction's receipt until it
+/// shows or [`LATE_RECEIPT_WAIT`] passes. On a slow chain a transaction can land after the
+/// wallet gave up: that's not a failure. `None` when `output` isn't that case.
+async fn late_receipt(ctx: &mut Ctx, output: &str) -> Option<anyhow::Result<Option<Receipt>>> {
+    let hash = timed_out_tx(output)?;
+    ctx.log(format!(
+        "the wallet stopped waiting for {}…; asking the sequencer for its receipt (up to {} min)",
+        &hash[..8],
+        LATE_RECEIPT_WAIT.as_secs() / 60
+    ));
+    let deadline = Instant::now() + LATE_RECEIPT_WAIT;
+    loop {
+        match ctx.rpc.receipt(&hash).await {
+            Ok(Some(receipt)) => return Some(Ok(Some(receipt))),
+            Ok(None) if Instant::now() < deadline => {}
+            Ok(None) => {
+                ctx.log(format!(
+                    "{hash} is still not in a block; it may yet land (getTransactionReceipt)"
+                ));
+                return Some(Ok(None));
+            }
+            Err(error) => return Some(Err(error)),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+/// Logs a late receipt and turns it into the call's outcome: `Ok` when it applied.
+fn late_outcome(ctx: &mut Ctx, what: &str, receipt: anyhow::Result<Option<Receipt>>) -> anyhow::Result<()> {
+    match receipt? {
+        Some(Receipt { success: true, fee }) => {
+            ctx.log(format!("✓ {what} landed late, in a block: applied (fee {fee})"));
+            Ok(())
+        }
+        Some(Receipt { success: false, fee }) => {
+            ctx.log(format!("✗ {what} landed late, in a block, but reverted (fee {fee} charged)"));
+            bail!("{what} reverted")
+        }
+        None => bail!("{what} wasn't in a block within the wait; it may still land"),
+    }
+}
+
 /// Sends a lez-programs program's call with `spel send`. spel simulates it first and sends
 /// nothing that would be refused; once it's included, it prints each declared actor that changed.
 pub async fn spel_call(ctx: &mut Ctx, call: &SpelCall) -> anyhow::Result<()> {
@@ -1206,6 +1269,10 @@ pub async fn spel_call(ctx: &mut Ctx, call: &SpelCall) -> anyhow::Result<()> {
         .await?;
     if output.ok {
         return Ok(());
+    }
+    // spel stopped waiting, but the call may have landed since.
+    if let Some(receipt) = late_receipt(ctx, &output.out).await {
+        return late_outcome(ctx, &format!("the call to {}", call.name), receipt);
     }
     // spel exits with EXIT_NO_CHANGE for a refusal in simulation (nothing sent) and for an
     // included call that changed nothing; anything else is a failure to send.
@@ -1246,8 +1313,15 @@ pub async fn call(ctx: &mut Ctx, call: &PlannedCall) -> anyhow::Result<()> {
     let log_offset = sequencer::log_len(&ctx.state_dir);
     let managed = sequencer::managed_pgid(&ctx.state_dir).is_some();
     let command = ctx.wallet(&call.wallet_args.iter().map(String::as_str).collect::<Vec<_>>());
-    ctx.run_ok(&format!("wallet program call ({})", call.name), command)
-        .await?;
+    let label = format!("wallet program call ({})", call.name);
+    let output = ctx.run(&label, command).await?;
+    if !output.ok {
+        // The wallet stopped waiting, but the call may have landed since.
+        match late_receipt(ctx, &output.out).await {
+            Some(receipt) => late_outcome(ctx, &format!("the call to {}", call.name), receipt)?,
+            None => bail!("`{label}` failed"),
+        }
+    }
     for (id, pda) in &call.pdas {
         ctx.send(Msg::Watch(id.clone(), format!("PDA of {}", call.name), pda.clone()));
     }
@@ -1416,11 +1490,16 @@ pub async fn transfer(ctx: &mut Ctx, from: &str, to: &Recipient, amount: u128) -
         &amount_text,
     ]);
     let via = if by_key { " (by initial key)" } else { "" };
-    ctx.run_ok(
-        &format!("wallet auth-transfer send {amount} {} → {}{via}", short(from), short(to)),
-        command,
-    )
-    .await?;
+    let label = format!("wallet auth-transfer send {amount} {} → {}{via}", short(from), short(to));
+    let output = ctx.run(&label, command).await?;
+    if !output.ok {
+        // The wallet stopped waiting, but the transfer may have landed since: then the
+        // balances below say what it did.
+        match late_receipt(ctx, &output.out).await {
+            Some(receipt) => late_outcome(ctx, "the transfer", receipt)?,
+            None => bail!("`{label}` failed"),
+        }
+    }
 
     // The credit is an async message: give it up to a minute to land.
     let deadline = Instant::now() + Duration::from_mins(1);
@@ -1691,6 +1770,28 @@ mod tests {
         assert_eq!(parse_amount("0"), None);
         assert_eq!(parse_amount("-5"), None);
         assert_eq!(parse_amount("ten"), None);
+    }
+
+    #[test]
+    fn finds_the_transaction_the_wallet_stopped_waiting_for() {
+        // spel send on the public testnet, 2026-12-02.
+        let spel = "Fee payer: jz-test (BRuF2FQCYEpuJPNjLhRK1p43uK5HunbvRShkpuZzNfYS)\n\
+            Submitted 06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa, waiting for a block...\n\
+            \u{274c} 06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa was not included: \
+            Transaction not found in preconfigured amount of blocks\n";
+        assert_eq!(
+            timed_out_tx(spel).as_deref(),
+            Some("06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa")
+        );
+        // A deploy: the last hash named is the one that timed out.
+        let deploy = "Transaction hash is BCBE423A6499B568392ACFB0554F243495D9A48F8C059E9861FCE74A8B29CB79\n\
+            Transaction hash is 1111111111111111111111111111111111111111111111111111111111111111\n\
+            Error: segment 1 transaction did not finalize\nCaused by:\n    \
+            Transaction not found in preconfigured amount of blocks\n";
+        assert_eq!(timed_out_tx(deploy).as_deref(), Some(&"1".repeat(64)[..]));
+        // Any other failure isn't this case, and an account id isn't a hash.
+        assert_eq!(timed_out_tx("Refused in simulation, so not sent: no"), None);
+        assert_eq!(timed_out_tx(&format!("{NOT_FOUND_IN_BLOCKS}: Public/BRuF2FQC")), None);
     }
 
     #[test]
