@@ -130,6 +130,8 @@ Keep LEZ at `v0.4.1` and spel on its local `lez-v0.4.1` branch: spel v0.8.0 with
 | `c` / `C` | Show the node's config / set which config file it uses |
 | `j` / `k`, `g` | Select a wallet, refresh now |
 
+**logosctl 0.4.0 or later is needed**: prog-tui starts the node with `logosctl --timeout 120000 call blockchain_module start …`, so a node replaying its stored blocks isn't reported as failed after logosctl's default 20 s (0.4.0 answers a call that ran out its budget with `METHOD_FAILED`/`timeout`, which prog-tui reads as "still starting"). Stopping waits up to 150 s, since 0.4.0 unloads each module with a grace of up to 14 s.
+
 logosctl 1.0.0's daemon has segfaulted (in `libQt6RemoteObjects`) while calls to its node were pending and the node was still syncing after a start. So prog-tui keeps those calls few:
 
 - From the LEZ view it asks only `logosctl status` (for the tab's dot), never the node.

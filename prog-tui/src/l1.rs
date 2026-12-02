@@ -31,6 +31,19 @@ pub const MODULE: &str = "blockchain_module";
 /// clients were killed, logosctl 1.0.0), so prog-tui never kills one.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The node's `start` budget, as `logosctl --timeout` (logosctl 0.4.0 on): the daemon's default for
+/// a module call is 20 s, and a node replaying its stored blocks can take longer to answer. The
+/// node starts anyway; this only keeps the call from reporting a timeout meanwhile.
+const START_BUDGET_MS: &str = "120000";
+
+/// How long prog-tui waits for `start`: the budget, and the 5 s logosctl waits on top of it for the
+/// daemon's answer, and a margin.
+const START_WAIT: Duration = Duration::from_secs(135);
+
+/// How long prog-tui waits for `logosctl daemon stop`: the daemon unloads each module in turn,
+/// giving each up to 14 s (logosctl 0.4.0), so six modules can take a minute and a half.
+const DAEMON_STOP_WAIT: Duration = Duration::from_secs(150);
+
 /// A logosctl client: in a session of its own, so a terminal hang-up or Ctrl-C in prog-tui never
 /// reaches it, and never killed, not even when prog-tui stops waiting for it.
 fn client(program: &Path, args: &[&str]) -> Command {
@@ -381,6 +394,15 @@ async fn logosctl(program: &Path, args: &[&str]) -> Result<Value, String> {
 
 fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Whether `value` is logosctl's answer to a module call that ran out its budget (logosctl 0.4.0
+/// on: `{"code":"METHOD_FAILED","error":{"code":"timeout",…},"status":"error"}`), as opposed to one
+/// the module refused.
+fn is_call_timeout(value: &Value) -> bool {
+    value.get("status").and_then(Value::as_str) == Some("error")
+        && value.get("code").and_then(Value::as_str) == Some("METHOD_FAILED")
+        && value.pointer("/error/code").and_then(Value::as_str) == Some("timeout")
 }
 
 /// logosctl's own error object: `{"code":…,"message":…,"status":"error"}`.
@@ -767,10 +789,28 @@ pub async fn start(ctx: &mut Ctx, config: Option<PathBuf>) -> anyhow::Result<()>
     let config_text = config.display().to_string();
     let (config_arg, deployment) = (text_arg(&config_text), text_arg(""));
     let label = format!("logosctl call {MODULE} start {config_arg} {deployment}");
-    let args = ["call", MODULE, "start", config_arg.as_str(), deployment.as_str()];
-    let (_, out) = run(ctx, &label, &program, &args, Duration::from_secs(120)).await?;
+    let args = [
+        "--timeout",
+        START_BUDGET_MS,
+        "call",
+        MODULE,
+        "start",
+        config_arg.as_str(),
+        deployment.as_str(),
+    ];
+    let (_, out) = run(ctx, &label, &program, &args, START_WAIT).await?;
     let reply: Value = serde_json::from_str(out.trim())
         .map_err(|_| anyhow!("logosctl's reply isn't JSON: {}", first_line(&out).unwrap_or("")))?;
+    if is_call_timeout(&reply) {
+        // The module didn't answer within the budget, and a node replaying its stored blocks is
+        // slow to: it's most likely starting. The L1 view shows it from its log.
+        ctx.log(
+            "L1: the node is slow to answer `start` (replaying stored blocks?); it's most likely \
+             starting: the L1 view follows it from its log"
+                .to_owned(),
+        );
+        return Ok(());
+    }
     if let Some(error) = top_level_error(&reply) {
         bail!("the node didn't start: {error}");
     }
@@ -791,7 +831,7 @@ pub async fn stop(ctx: &mut Ctx) -> anyhow::Result<()> {
         let label = format!("logosctl call {MODULE} stop");
         run(ctx, &label, &program, &["call", MODULE, "stop"], Duration::from_secs(120)).await?;
     }
-    run(ctx, "logosctl daemon stop", &program, &["daemon", "stop"], Duration::from_secs(60)).await?;
+    run(ctx, "logosctl daemon stop", &program, &["daemon", "stop"], DAEMON_STOP_WAIT).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while daemon_running(&program).await {
         if tokio::time::Instant::now() > deadline {
@@ -2283,6 +2323,27 @@ mod tests {
         assert!(log.started() && !log.online && log.shut_down.is_none());
         text += &line("2026-12-01T19:00:00.000000Z", "INFO", "logos_blockchain::blend::service", "Chain is now Online.");
         assert!(parse_own_node_log(&text).online);
+    }
+
+    #[test]
+    fn tells_a_call_timeout_from_other_errors() {
+        // What logosctl printed when `start` ran out its 20 s while the node replayed blocks.
+        let timeout: Value = serde_json::from_str(
+            r#"{"code":"METHOD_FAILED","error":{"code":"timeout","message":"call to 'blockchain_module.start' timed out after 20000ms","origin":"blockchain_module"},"message":"Call to blockchain_module.start failed (timeout: call to 'blockchain_module.start' timed out after 20000ms).","status":"error"}"#,
+        )
+        .unwrap();
+        assert!(is_call_timeout(&timeout));
+        let refused: Value = serde_json::from_str(
+            r#"{"method":"start","module":"blockchain_module","result":{"error":"The node is already running.","success":false,"value":null},"status":"ok"}"#,
+        )
+        .unwrap();
+        assert!(!is_call_timeout(&refused));
+        // The bare error 0.3.x gave, which can't say whether the method ran.
+        let bare: Value = serde_json::from_str(
+            r#"{"code":"RPC_FAILED","message":"callModuleMethod('blockchain_module','start') RPC call failed.","status":"error"}"#,
+        )
+        .unwrap();
+        assert!(!is_call_timeout(&bare));
     }
 
     #[test]
