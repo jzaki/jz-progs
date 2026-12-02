@@ -33,7 +33,7 @@ cargo run --release -- local     # or skip it: a network's key, as the selector'
 }
 ```
 
-- **Addresses:** an IP or host, with an optional port (default 3040, the sequencer's RPC port) and an optional `http://` or `https://`.
+- **Addresses:** an IP or host, with an optional port (default 3040, the sequencer's RPC port) and an optional `http://` or `https://`. An `https://` URL without a port keeps HTTPS's own (443), as the public testnet's `https://testnet.lez.logos.co` does.
 - **The channel id isn't needed** to use the network: the wallet only talks to the sequencer's RPC. When it's given, prog-tui compares it with the sequencer's `getChannelId`, and the status bar shows `channel ✓`, or the channel it found in red. A wrong address shows up at once, rather than as accounts that aren't there.
 - **`poll_timeout` is optional:** the wallet's `seq_poll_timeout` on that network (`5s`, `500ms`, `1m`). The wallet waits for a sent transaction by sleeping this long between looks, up to `seq_tx_poll_max_blocks` (60) looks, so about 60 × it in all. Leave it out for a chain with 1s blocks: the wallet then gets LEZ's debug config's value (1s). A chain with blocks a minute apart wants `5s` (about 5 minutes); with 1s, the wallet gives up on a transaction that then lands, as `Transaction not found in preconfigured amount of blocks`.
 - **The file as checked in** lists LEZ's four-sequencer docker devnet (`docker-compose.yml` in LEZ publishes their RPCs on ports 3040–3043, on channel `0101…`). Edit it for your devnet's addresses. LEZ's local standalone sequencer also listens on 3040, so with it running, the first devnet entry reaches it.
