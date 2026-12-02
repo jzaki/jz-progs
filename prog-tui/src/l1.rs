@@ -189,6 +189,13 @@ fn parse_log_lines(text: &str, daemon: bool) -> NodeLog {
             }
         } else if line.contains("Chain is now Online") {
             log.online = true;
+        } else if line.contains("Error while awaiting ServiceRunner's JoinHandle") && line.contains("was cancelled") {
+            // The node was stopped (the module's `stop`, or its host quitting): its services are
+            // cancelled one by one, with no shutdown line. Forget the run, unless it shut itself
+            // down first, which the view explains better.
+            if log.shut_down.is_none() {
+                log = NodeLog::default();
+            }
         } else if line.contains("Initiating graceful shutdown") {
             let why = line
                 .split("ERROR")
@@ -2276,6 +2283,31 @@ mod tests {
         assert!(log.started() && !log.online && log.shut_down.is_none());
         text += &line("2026-12-01T19:00:00.000000Z", "INFO", "logos_blockchain::blend::service", "Chain is now Online.");
         assert!(parse_own_node_log(&text).online);
+    }
+
+    #[test]
+    fn a_stopped_node_is_not_started() {
+        // The tail of a 0.4.0 node's own log after the module's `stop`: the last phase was
+        // Following, then every service is cancelled.
+        let esc = '\u{1b}';
+        let line = |time: &str, target: &str, text: &str| {
+            format!("{esc}[2m{time}{esc}[0m {esc}[31mERROR{esc}[0m {esc}[2m{target}{esc}[0m{esc}[2m:{esc}[0m {text}\n")
+        };
+        let mut text = line("2026-12-02T06:00:00.000000Z", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-02T06:00:30.000000Z", "logos_blockchain::chain::service", "entering Following phase");
+        assert!(parse_own_node_log(&text).started());
+        text += &line("2026-12-02T07:03:26.967173Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 17 was cancelled");
+        text += &line("2026-12-02T07:03:26.967549Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 35 was cancelled");
+        let log = parse_own_node_log(&text);
+        assert!(!log.started() && log.phase.is_none() && log.shut_down.is_none(), "{log:?}");
+        // A start after it is a new run.
+        text += &line("2026-12-02T07:20:00.000000Z", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-02T07:20:10.000000Z", "logos_blockchain::chain::service", "entering InitialBlockDownload phase");
+        assert_eq!(parse_own_node_log(&text).phase.as_deref(), Some("InitialBlockDownload"));
+        // A node that shut itself down first keeps saying why.
+        let mut failed = line("2026-12-02T08:00:00.000000Z", "logos_blockchain::chain::network", "Initial Block Download failed: AllPeersFailed(AllPeersFailed). Initiating graceful shutdown. Retry");
+        failed += &line("2026-12-02T08:00:01.000000Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 1 was cancelled");
+        assert!(parse_own_node_log(&failed).shut_down.is_some());
     }
 
     /// The `pow:` section of logos-docs' sample `user_config.yaml` for blockchain module 0.4.0.
