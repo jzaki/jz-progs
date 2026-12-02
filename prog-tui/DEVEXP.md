@@ -111,7 +111,7 @@ How far each tool goes per task. ● covers it; ◐ covers part of it, or with c
 
 Tasks no tool covers well yet:
 - **One LEZ version upstream.** Upstream spel v0.8.0 and lez-programs pin `v0.4.0-rc6`; LEZ is at `v0.4.1`. Signatures are bound to the zone since v0.4.1, so upstream spel can't sign for a v0.4.1 chain: here it runs from a local branch.
-- **A LEZ v0.4 testnet.** The L1 side of testnet v0.4 is out: blockchain module `0.4.0`, bootstrap peers on `65.109.51.37` (logos-docs' CLI node guide, logos-node), new rules from 7 December 2026 15:10 UTC. The LEZ side isn't: logos-docs' Testnet endpoints page lists the v0.4 LEZ RPC, explorer and channel as TBD, and `https://testnet.lez.logos.co` (the wallet's `testnet` alias) is still the v0.3 testnet. The docker devnet and prog-tui's `networks.json` stand in.
+- **Sending to the LEZ v0.4 testnet.** `https://testnet.lez.logos.co`, the wallet UI's preset, serves LEZ v0.4.1 on channel `0404…04` (zone `52a0e231…`, checked 2026-12-02). A follower of that channel reads state but can't get transactions included (not in the committee, no gossip peers), so use the public RPC to send. logos-docs' endpoints page still lists v0.4 as TBD and the wallet's `testnet` alias is a July 2026 default.
 - **Docs for v0.4.0's changes.** The actor book, INTRO.md and spel's tutorial predate explicit grants, zone-bound signatures and key rotation.
 - **Engine tests for your own guests.** lez-programs' harness lives inside its workspace, and `spel init` gives unit tests only. A single-file guest gets no in-process tests, only `lez-dryrun` against a running chain.
 - **Signers.** spel doesn't infer them. lez-dryrun does, for public calls only.
