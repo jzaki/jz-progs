@@ -86,7 +86,7 @@ pub(crate) fn on_balance(input: &ReceiveInput, reply: &StateReply) -> Response {
 /// that seed. As at `Create`, it must not be the public PDA.
 pub(crate) fn adopt(input: &ReceiveInput, config: Config) -> Response {
     assert!(
-        input.is_authorized,
+        input.is_authorized(),
         "only a predecessor, granting this vault's seed, hands over a vault"
     );
     let seed = seed_for(config.create_key, config.generation);

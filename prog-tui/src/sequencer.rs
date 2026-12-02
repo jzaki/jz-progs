@@ -87,14 +87,14 @@ pub fn managed_pgid(state_dir: &Path) -> Option<i32> {
 
 /// `host:port` from `http://host:port/...`.
 pub fn host_port(url: &str) -> Option<(String, u16)> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let (rest, default_port) = match url.strip_prefix("https://") {
+        Some(rest) => (rest, 443),
+        None => (url.strip_prefix("http://").unwrap_or(url), 80),
+    };
     let authority = rest.split('/').next()?;
     match authority.rsplit_once(':') {
         Some((host, port)) => Some((host.to_owned(), port.parse().ok()?)),
-        None => Some((authority.to_owned(), 80)),
+        None => Some((authority.to_owned(), default_port)),
     }
 }
 
@@ -104,7 +104,9 @@ pub fn port_open(url: &str) -> bool {
     }) else {
         return false;
     };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    // A remote sequencer (the public testnet) needs longer than a local one.
+    let timeout = if addr.ip().is_loopback() { 300 } else { 2000 };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout)).is_ok()
 }
 
 /// The pid listening on the sequencer's port, from `ss`.
@@ -315,6 +317,10 @@ mod tests {
         assert_eq!(
             host_port("http://localhost/x"),
             Some(("localhost".into(), 80))
+        );
+        assert_eq!(
+            host_port("https://testnet.lez.logos.co"),
+            Some(("testnet.lez.logos.co".into(), 443))
         );
     }
 

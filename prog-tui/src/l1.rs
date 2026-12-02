@@ -132,19 +132,48 @@ impl NodeLog {
 }
 
 /// `[2026-11-19 09:33:04.709] …` → `2026-11-19 09:33:04`.
+/// A log line's time, `2026-11-19 09:33:00`: the daemon's `[2026-11-19 09:33:00.101] …`, or the
+/// node's own `2026-11-19T09:33:00.101Z …`.
 fn log_time(line: &str) -> Option<String> {
-    let stamp = line.strip_prefix('[')?.split(']').next()?;
-    Some(stamp.split('.').next()?.to_owned())
+    if let Some(rest) = line.strip_prefix('[') {
+        let stamp = rest.split(']').next()?;
+        return Some(stamp.split('.').next()?.to_owned());
+    }
+    let stamp = line.split_whitespace().next()?;
+    let (date, time) = stamp.split_once('T')?;
+    Some(format!("{date} {}", time.split(['.', 'Z']).next()?))
 }
 
 /// Reads the node's phase from the daemon's log (one file per daemon start). The node logs
 /// through the daemon, so this needs no call to it.
 pub fn parse_node_log(text: &str) -> NodeLog {
+    parse_log_lines(text, true)
+}
+
+/// Reads the node's phase from its own log file (`tracing.logger.file`), whose lines carry no
+/// module tag and are coloured. Each start begins with `Service 'Tracing' is ready.`.
+pub fn parse_own_node_log(text: &str) -> NodeLog {
+    parse_log_lines(text, false)
+}
+
+fn parse_log_lines(text: &str, daemon: bool) -> NodeLog {
     let mut log = NodeLog::default();
     for line in text.lines() {
-        if !line.contains("[blockchain_module]") {
+        if daemon && !line.contains("[blockchain_module]") {
             continue;
         }
+        let plain;
+        let line = if daemon {
+            line
+        } else {
+            plain = crate::sequencer::strip_ansi(line);
+            if plain.contains("Service 'Tracing' is ready.") {
+                // A (re)start: what came before belongs to the last run.
+                log = NodeLog::default();
+                continue;
+            }
+            plain.as_str()
+        };
         if let Some(rest) = line.split("entering ").nth(1)
             && let Some(phase) = rest.strip_suffix(" phase").or_else(|| rest.split(" phase").next())
             && !phase.contains(' ')
@@ -160,6 +189,13 @@ pub fn parse_node_log(text: &str) -> NodeLog {
             }
         } else if line.contains("Chain is now Online") {
             log.online = true;
+        } else if line.contains("Error while awaiting ServiceRunner's JoinHandle") && line.contains("was cancelled") {
+            // The node was stopped (the module's `stop`, or its host quitting): its services are
+            // cancelled one by one, with no shutdown line. Forget the run, unless it shut itself
+            // down first, which the view explains better.
+            if log.shut_down.is_none() {
+                log = NodeLog::default();
+            }
         } else if line.contains("Initiating graceful shutdown") {
             let why = line
                 .split("ERROR")
@@ -181,9 +217,50 @@ pub fn parse_node_log(text: &str) -> NodeLog {
 }
 
 /// The current daemon's log: `<session>/logs/daemon.log`, a link to this start's file.
-pub fn read_node_log() -> Option<NodeLog> {
-    let text = std::fs::read(session_dir().join("logs/daemon.log")).ok()?;
-    Some(parse_node_log(&String::from_utf8_lossy(&text)))
+/// The node's phase: from the daemon's log, and from the node's own log file beside `config`.
+/// Blockchain module 0.4.0 logs every block it receives through the daemon, whose log rotates at
+/// 10 MB, so during the block download the phase lines leave the daemon's log within minutes; the
+/// node's own (hourly) log keeps them. Where it has a phase, it wins.
+pub fn read_node_log(config: Option<&Path>) -> Option<NodeLog> {
+    let daemon = std::fs::read(session_dir().join("logs/daemon.log"))
+        .ok()
+        .map(|text| parse_node_log(&String::from_utf8_lossy(&text)));
+    let own = config.and_then(own_node_log_text).map(|text| parse_own_node_log(&text));
+    match (daemon, own) {
+        (Some(daemon), Some(own)) if own.phase.is_some() || own.shut_down.is_some() => Some(NodeLog {
+            slot: daemon.slot.or(own.slot),
+            slot_at: if daemon.slot.is_some() { daemon.slot_at } else { own.slot_at },
+            ..own
+        }),
+        (daemon, own) => daemon.or(own),
+    }
+}
+
+/// The node's own log, its latest three hourly files in order: in `tracing.logger.file.directory`
+/// (else beside the config), named `<tracing.logger.file.prefix>.<date-hour>` (default prefix
+/// `logos-blockchain.log`).
+fn own_node_log_text(config: &Path) -> Option<String> {
+    let document: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let file = document.get("tracing").and_then(|t| t.get("logger")).and_then(|l| l.get("file"));
+    let setting = |key: &str| file.and_then(|f| f.get(key)).and_then(serde_yaml::Value::as_str).map(str::to_owned);
+    let dir = setting("directory")
+        .map(PathBuf::from)
+        .or_else(|| config.parent().map(Path::to_path_buf))?;
+    let prefix = format!("{}.", setting("prefix").unwrap_or_else(|| "logos-blockchain.log".to_owned()));
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && !name.ends_with(".latest"))
+        .collect();
+    names.sort();
+    let start = names.len().saturating_sub(3);
+    let mut text = String::new();
+    for name in &names[start..] {
+        text.push_str(&String::from_utf8_lossy(&std::fs::read(dir.join(name)).ok()?));
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -475,7 +552,11 @@ pub async fn gather(config: Option<PathBuf>, full: bool) -> L1Status {
     if !status.running() {
         return status;
     }
-    status.node_log = tokio::task::spawn_blocking(read_node_log).await.ok().flatten();
+    let config = status.config.clone();
+    status.node_log = tokio::task::spawn_blocking(move || read_node_log(config.as_deref()))
+        .await
+        .ok()
+        .flatten();
     if !full {
         return status;
     }
@@ -647,14 +728,15 @@ pub async fn start(ctx: &mut Ctx, config: Option<PathBuf>) -> anyhow::Result<()>
         let (ok, _) = run(ctx, &label, &program, &["module", "load", MODULE], TIMEOUT).await?;
         if !ok || !module_loaded(&program).await {
             bail!(
-                "{MODULE} didn't load. Is it installed in this session? \
-                 logosctl package install ./blockchain_module-<version>.lgx"
+                "{MODULE} didn't load. Is it installed in this session? For testnet v0.4: \
+                 logosctl catalog refresh, then logosctl package install blockchain_module \
+                 --version 0.4.0 --yes"
             );
         }
     }
 
     // The log says whether the node was started; asking the node fails while it bootstraps.
-    match read_node_log() {
+    match read_node_log(config.as_deref()) {
         Some(log) if log.started() => {
             ctx.log(format!(
                 "L1: the node is already running (phase {}{})",
@@ -668,6 +750,10 @@ pub async fn start(ctx: &mut Ctx, config: Option<PathBuf>) -> anyhow::Result<()>
                 "L1: the node had shut itself down ({}); starting it again",
                 log.shut_down.as_deref().unwrap_or("")
             ));
+            // The module still counts a node that shut itself down as running (0.4.0: `start`
+            // answers "The node is already running."), so stop it first.
+            let label = format!("logosctl call {MODULE} stop");
+            run(ctx, &label, &program, &["call", MODULE, "stop"], TIMEOUT).await?;
         }
         _ if node_started(&program).await => {
             ctx.log("L1: the node is already running");
@@ -722,11 +808,12 @@ pub async fn stop(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// How a deposit names its LEZ recipient (its `metadata`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataForm {
-    /// `borsh(DepositMetadata { recipient: Identified(Key(pk)) })`, `01 00 ‖ pk`: what LEZ
-    /// v0.4.0-rc3's bridge (`bridge_core::deposit`) parses.
+    /// `borsh(DepositMetadata { recipient: Identified(Key(initial key)) })`, `01 00 ‖ initial
+    /// key` (the key's type byte, then its commitment): what LEZ v0.4.1's bridge
+    /// (`bridge_core::deposit`) parses.
     Key,
     /// The recipient's 32-byte account id, as the Logos Blockchain app's guide describes for the
-    /// LEZ testnet. LEZ v0.4.0-rc3's bridge rejects this form.
+    /// LEZ testnet. LEZ v0.4's bridge rejects this form.
     Account,
 }
 
@@ -741,7 +828,7 @@ impl MetadataForm {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Key => "key: evidence, 01 00 ‖ pk or 01 01 ‖ program ‖ seed (LEZ v0.4)",
+            Self::Key => "key: evidence, 01 00 ‖ initial key or 01 01 ‖ program ‖ seed (LEZ v0.4)",
             Self::Account => "account (the 32-byte account id)",
         }
     }
@@ -749,13 +836,13 @@ impl MetadataForm {
 
 /// The LEZ account a deposit credits, as entered. LEZ's bridge credits the account its metadata's
 /// evidence names (`PublicAccountEvidence`): a public key, or a PDA's program and seed. A bare id
-/// carries no evidence; the wallet supplies the pk of one it holds.
+/// carries no evidence; the wallet supplies the initial key of one it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LezRecipient {
     /// A base58 account id.
     Id(String),
-    /// A public key (hex), and the account id it gives.
-    Key { pk: String, id: String },
+    /// An initial key (33 bytes of hex), and the account id it gives.
+    Key { key: String, id: String },
     /// `pda:<program>/<seed>`: the PDA of `program` (base58) for `seed`, and its id.
     Pda { program: String, seed: [u8; 32], id: String },
 }
@@ -781,7 +868,7 @@ impl LezRecipient {
         }
         Ok(match jobs::Recipient::parse(text) {
             jobs::Recipient::Id(id) => Self::Id(id),
-            jobs::Recipient::Key { pk, id } => Self::Key { pk, id },
+            jobs::Recipient::Key { key, id } => Self::Key { key, id },
         })
     }
 
@@ -818,7 +905,7 @@ pub struct BridgeRequest {
 #[derive(Clone, Debug)]
 pub struct BridgeCall {
     pub request: BridgeRequest,
-    /// What names the LEZ account in the metadata, for the plan: `pk <hex>`, `PDA …`, or
+    /// What names the LEZ account in the metadata, for the plan: `initial key <hex>`, `PDA …`, or
     /// none for the `account` form.
     pub evidence: Option<String>,
     /// The deposit's metadata, hex.
@@ -874,13 +961,14 @@ fn is_hex32(text: &str) -> bool {
 }
 
 /// A deposit's metadata for a key-held LEZ account, as LEZ's bridge reads it
-/// (`bridge_core::DepositMetadata`): tag 1 (`Identified`), evidence tag 0 (`Key`), the public key.
-pub fn deposit_metadata(pk: &str) -> anyhow::Result<String> {
-    let pk = pk.trim().to_ascii_lowercase();
-    if !is_hex32(&pk) {
-        bail!("a LEZ public key is 32 bytes of hex, not {pk:?}");
+/// (`bridge_core::DepositMetadata`): tag 1 (`Identified`), evidence tag 0 (`Key`), then the
+/// account's initial key, a borsh `SigningKeyState` (type byte 0 for Schnorr, the commitment).
+pub fn deposit_metadata(initial_key: &str) -> anyhow::Result<String> {
+    let key = initial_key.trim().trim_start_matches("0x").to_ascii_lowercase();
+    if jobs::Recipient::parse(&key) == jobs::Recipient::Id(key.clone()) {
+        bail!("a LEZ initial key is 33 bytes of hex starting 00 (Schnorr), not {key:?}");
     }
-    Ok(format!("0100{pk}"))
+    Ok(format!("0100{key}"))
 }
 
 /// A deposit's metadata for a PDA: tag 1 (`Identified`), evidence tag 1 (`Pda`), the program's
@@ -902,12 +990,12 @@ pub fn account_metadata(account: &str) -> anyhow::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The `pk <hex>` line of `wallet account get --keys`.
-pub fn parse_pk(output: &str) -> Option<String> {
+/// The `initial key <hex>` line of `wallet account get --keys`.
+pub fn parse_initial_key(output: &str) -> Option<String> {
     output
         .lines()
-        .find_map(|line| line.trim().strip_prefix("pk "))
-        .map(|pk| pk.trim().to_ascii_lowercase())
+        .find_map(|line| line.trim().strip_prefix("initial key "))
+        .map(|key| key.trim().to_ascii_lowercase())
 }
 
 /// `wallet_get_notes`' `{"notes":[{"id","value"}],"tip"}` as `(id, value)` pairs.
@@ -961,8 +1049,8 @@ pub async fn plan_bridge(ctx: &mut Ctx, request: BridgeRequest) -> anyhow::Resul
 
     let (evidence, metadata) = match (request.metadata, &request.to) {
         (MetadataForm::Account, to) => (None, account_metadata(to.id())?),
-        (MetadataForm::Key, LezRecipient::Key { pk, .. }) => {
-            (Some(format!("pk {pk}")), deposit_metadata(pk)?)
+        (MetadataForm::Key, LezRecipient::Key { key, .. }) => {
+            (Some(format!("initial key {key}")), deposit_metadata(key)?)
         }
         (MetadataForm::Key, LezRecipient::Pda { program, seed, .. }) => (
             Some(format!("PDA of {program}, seed 0x{}", crate::rpc::hex(seed))),
@@ -971,15 +1059,15 @@ pub async fn plan_bridge(ctx: &mut Ctx, request: BridgeRequest) -> anyhow::Resul
         (MetadataForm::Key, LezRecipient::Id(id)) => {
             let keys = ctx.wallet(&["account", "get", "--keys", "-a", &format!("Public/{id}")]);
             let output = ctx.run_quiet("wallet account get --keys", keys).await;
-            let pk = output.ok().and_then(|output| parse_pk(&output.out)).ok_or_else(|| {
+            let key = output.ok().and_then(|output| parse_initial_key(&output.out)).ok_or_else(|| {
                 anyhow!(
                     "{} isn't a public account in this wallet, so its id alone can't name it: \
-                     enter its public key (64 hex) or pda:<program>/<seed> as `to`, or metadata \
+                     enter its initial key (66 hex) or pda:<program>/<seed> as `to`, or metadata \
                      `account` if this network's bridge takes a bare id",
                     jobs::short(id)
                 )
             })?;
-            (Some(format!("pk {pk}")), deposit_metadata(&pk)?)
+            (Some(format!("initial key {key}")), deposit_metadata(&key)?)
         }
     };
 
@@ -1365,6 +1453,9 @@ pub struct PowSettings {
     pub tick: ClaimTick,
     /// Empty: auto-claim stays off.
     pub targets: Vec<ClaimTarget>,
+    /// `pow.mining.start_on_boot` (blockchain module 0.4.0 on): start mining each time the node
+    /// goes Online. `None`: the config doesn't say (a 0.3.x config has no such field).
+    pub start_on_boot: Option<bool>,
 }
 
 impl Default for PowSettings {
@@ -1374,8 +1465,25 @@ impl Default for PowSettings {
             max_tickets_per_block: 1,
             tick: ClaimTick::default(),
             targets: Vec::new(),
+            start_on_boot: None,
         }
     }
+}
+
+/// Whether the config is in blockchain module 0.4.0's format or later (its top-level `version`),
+/// so it has `pow.mining.start_on_boot`. A file without `version` is a 0.3.2 config.
+pub fn config_has_start_on_boot(text: &str) -> bool {
+    let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return false;
+    };
+    let version = match document.get("version") {
+        Some(serde_yaml::Value::String(version)) => version.clone(),
+        Some(serde_yaml::Value::Number(version)) => version.to_string(),
+        _ => return false,
+    };
+    let mut parts = version.trim().split('.').map(|part| part.parse::<u64>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (0, 4)
 }
 
 impl PowSettings {
@@ -1391,8 +1499,12 @@ impl PowSettings {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let boot = match self.start_on_boot {
+            Some(true) => " · mines on boot",
+            Some(false) | None => "",
+        };
         format!(
-            "threads {threads} · {} ticket/block · claim every {} · {targets}",
+            "threads {threads} · {} ticket/block · claim every {} · {targets}{boot}",
             self.max_tickets_per_block,
             self.tick.label()
         )
@@ -1402,8 +1514,11 @@ impl PowSettings {
     pub fn yaml(&self) -> String {
         let threads = self.max_threads.map_or("null".to_owned(), |n| n.to_string());
         let (unit, value) = self.tick.unit();
+        let boot = self
+            .start_on_boot
+            .map_or(String::new(), |boot| format!("    start_on_boot: {boot}\n"));
         let mut yaml = format!(
-            "pow:\n  mining:\n    max_threads: {threads}\n    max_tickets_per_block: {}\n  auto_claim:\n    \
+            "pow:\n  mining:\n    max_threads: {threads}\n    max_tickets_per_block: {}\n{boot}  auto_claim:\n    \
              tick:\n      unit: {unit}\n      value: {value}\n",
             self.max_tickets_per_block
         );
@@ -1460,6 +1575,13 @@ pub fn parse_pow_settings(text: &str) -> anyhow::Result<PowSettings> {
         if let Some(value) = mining.get("max_tickets_per_block") {
             settings.max_tickets_per_block = yaml_u64(value)
                 .ok_or_else(|| anyhow!("pow.mining.max_tickets_per_block isn't a number"))?;
+        }
+        if let Some(value) = mining.get("start_on_boot").filter(|value| !value.is_null()) {
+            settings.start_on_boot = Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| anyhow!("pow.mining.start_on_boot isn't true or false"))?,
+            );
         }
     }
     if let Some(claim) = pow.get("auto_claim") {
@@ -1540,6 +1662,17 @@ pub struct PowForm {
     pub tick: String,
     /// `PoWClaim=1000000, <hex>=500`; empty: none.
     pub targets: String,
+    /// `yes`/`no` for `pow.mining.start_on_boot`; `None`: leave it as the config has it.
+    pub start_on_boot: Option<String>,
+}
+
+/// `yes`/`no` (also `y`, `on`, `true`, …) as a bool; empty is no.
+pub fn parse_yes_no(what: &str, text: &str) -> anyhow::Result<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "yes" | "y" | "on" | "true" => Ok(true),
+        "no" | "n" | "off" | "false" | "" => Ok(false),
+        other => bail!("{what}: yes or no, not {other:?}"),
+    }
 }
 
 /// A planned rewrite of the config's `pow:` section.
@@ -1587,11 +1720,17 @@ pub fn pow_settings_from(form: &PowForm, names: &BTreeMap<String, String>) -> an
             threshold: whole(&format!("{}'s threshold", key.trim()), threshold)?,
         });
     }
+    let start_on_boot = form
+        .start_on_boot
+        .as_deref()
+        .map(|text| parse_yes_no("start on boot", text))
+        .transpose()?;
     Ok(PowSettings {
         max_threads,
         max_tickets_per_block: whole("tickets per block", &form.tickets)?,
         tick: ClaimTick::parse(&form.tick)?,
         targets,
+        start_on_boot,
     })
 }
 
@@ -1606,7 +1745,11 @@ pub fn plan_pow(
     let before = std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
     let current = parse_pow_settings(&before)?;
     let names = names_beside(Some(config));
-    let settings = pow_settings_from(form, &names)?;
+    let mut settings = pow_settings_from(form, &names)?;
+    if settings.start_on_boot.is_none() {
+        // Not asked: keep what the config has.
+        settings.start_on_boot = current.start_on_boot;
+    }
     for target in &settings.targets {
         let tracked = match known {
             Some(known) => known.iter().any(|key| key.eq_ignore_ascii_case(&target.public_key)),
@@ -1846,11 +1989,12 @@ mod tests {
 
     #[test]
     fn parses_lez_recipients() {
-        let pk = "0f8dd67e32040669f1f1471a762bacc8bef3e124959b3503b3f4a3d6ca7dbe21";
-        let key_id = "2iLgotABUSD6YSHvcgDiAfXGZijRfrKTPx6RTScphkTQ";
+        // lee_core's `an_initial_key_gives_its_account_id`.
+        let key = format!("00{}", "07".repeat(32));
+        let key_id = "N2k68narJVM21VGmt8V6nM5o9E38ASXxAwvLZzt7XjE";
         assert_eq!(
-            LezRecipient::parse(pk).unwrap(),
-            LezRecipient::Key { pk: pk.into(), id: key_id.into() }
+            LezRecipient::parse(&key).unwrap(),
+            LezRecipient::Key { key: key.clone(), id: key_id.into() }
         );
         assert_eq!(
             LezRecipient::parse(&format!("Public/{key_id}")).unwrap(),
@@ -1875,12 +2019,17 @@ mod tests {
 
     #[test]
     fn builds_deposit_metadata_like_lezs_bridge() {
-        let pk = "1ea4a67bf2daadba6192c64a9324accb347050f1d4d29d8a28ceb3226bc85be4";
-        // bridge_core's test: [1, 0] ++ key bytes.
-        assert_eq!(deposit_metadata(pk).unwrap(), format!("0100{pk}"));
+        // bridge_core's test: Schnorr, commitment [3; 32], as [1, 0, 0] ++ the commitment.
+        let key = format!("00{}", "03".repeat(32));
+        let pk = key.as_str();
+        assert_eq!(deposit_metadata(pk).unwrap(), format!("010000{}", "03".repeat(32)));
         assert!(deposit_metadata("12").is_err());
-        assert_eq!(parse_pk(&format!("Balance 0, nonce 0\npk {pk}\n")).as_deref(), Some(pk));
-        assert_eq!(parse_pk("Balance 0"), None);
+        assert!(deposit_metadata(&"03".repeat(32)).is_err(), "a 32-byte pk isn't an initial key");
+        assert_eq!(
+            parse_initial_key(&format!("Balance 0, nonce 0\ninitial key {pk}\n")).as_deref(),
+            Some(pk)
+        );
+        assert_eq!(parse_initial_key("Balance 0"), None);
         // The account form: the base58 id's 32 bytes.
         let account = account_metadata("2bMvhBNWxGYjSHegycMBvNNL4eaKm3dDiBUUApHL8dPy").unwrap();
         assert_eq!(account.len(), 64);
@@ -1901,7 +2050,7 @@ mod tests {
                 max_fee: 50_000,
                 metadata: MetadataForm::Key,
             },
-            evidence: Some(format!("pk {pk}")),
+            evidence: Some(format!("initial key {pk}")),
             metadata: deposit_metadata(pk).unwrap(),
             note: None,
         };
@@ -2034,6 +2183,7 @@ mod tests {
                 ClaimTarget { public_key: KEY_A.to_owned(), threshold: 1_000_000 },
                 ClaimTarget { public_key: KEY_B.to_owned(), threshold: 5 },
             ],
+            start_on_boot: Some(true),
         };
         assert_eq!(parse_pow_settings(&settings.yaml()).unwrap(), settings);
         // The defaults write what Basecamp wrote, line for line.
@@ -2068,6 +2218,7 @@ mod tests {
             tickets: "1".to_owned(),
             tick: "10s".to_owned(),
             targets: targets.to_owned(),
+            start_on_boot: None,
         };
         let settings = pow_settings_from(&form("auto", "powclaim=1_000_000, leaderfunding = 5"), &names).unwrap();
         assert_eq!(settings.max_threads, None);
@@ -2098,6 +2249,7 @@ mod tests {
             tickets: "1".to_owned(),
             tick: "10s".to_owned(),
             targets: targets.to_owned(),
+            start_on_boot: None,
         };
         // Unchanged: nothing to write.
         assert!(plan_pow(&config, &form(""), None).unwrap().1.is_none());
@@ -2109,6 +2261,90 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("PoWClaim ≥ 100")));
         assert!(write.after.starts_with("version: 0.3.5\nnetwork:"));
         assert_eq!(parse_pow_settings(&write.after).unwrap().targets.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_the_phase_from_the_nodes_own_log() {
+        // Blockchain module 0.4.0's own log file: coloured, with no module tag. An earlier run's
+        // shutdown is forgotten once the node starts again.
+        let esc = '\u{1b}';
+        let line = |time: &str, level: &str, target: &str, text: &str| {
+            format!("{esc}[2m{time}{esc}[0m {esc}[32m {level}{esc}[0m {esc}[2m{target}{esc}[0m{esc}[2m:{esc}[0m {text}\n")
+        };
+        let mut text = line("2026-12-01T17:56:19.421332Z", "INFO", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-01T17:56:25.000000Z", "ERROR", "logos_blockchain::chain::network", "Initial Block Download failed: AllPeersFailed(AllPeersFailed). Initiating graceful shutdown. Retry with different bootstrap peers");
+        assert!(parse_own_node_log(&text).shut_down.is_some());
+        text += &line("2026-12-01T17:58:54.400000Z", "INFO", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-01T17:58:54.438297Z", "INFO", "logos_blockchain::chain::service", "entering InitialBlockDownload phase");
+        let log = parse_own_node_log(&text);
+        assert_eq!(log.phase.as_deref(), Some("InitialBlockDownload"));
+        assert_eq!(log.since.as_deref(), Some("2026-12-01 17:58:54"));
+        assert!(log.started() && !log.online && log.shut_down.is_none());
+        text += &line("2026-12-01T19:00:00.000000Z", "INFO", "logos_blockchain::blend::service", "Chain is now Online.");
+        assert!(parse_own_node_log(&text).online);
+    }
+
+    #[test]
+    fn a_stopped_node_is_not_started() {
+        // The tail of a 0.4.0 node's own log after the module's `stop`: the last phase was
+        // Following, then every service is cancelled.
+        let esc = '\u{1b}';
+        let line = |time: &str, target: &str, text: &str| {
+            format!("{esc}[2m{time}{esc}[0m {esc}[31mERROR{esc}[0m {esc}[2m{target}{esc}[0m{esc}[2m:{esc}[0m {text}\n")
+        };
+        let mut text = line("2026-12-02T06:00:00.000000Z", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-02T06:00:30.000000Z", "logos_blockchain::chain::service", "entering Following phase");
+        assert!(parse_own_node_log(&text).started());
+        text += &line("2026-12-02T07:03:26.967173Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 17 was cancelled");
+        text += &line("2026-12-02T07:03:26.967549Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 35 was cancelled");
+        let log = parse_own_node_log(&text);
+        assert!(!log.started() && log.phase.is_none() && log.shut_down.is_none(), "{log:?}");
+        // A start after it is a new run.
+        text += &line("2026-12-02T07:20:00.000000Z", "logos_blockchain::tracing::service", "Service 'Tracing' is ready.");
+        text += &line("2026-12-02T07:20:10.000000Z", "logos_blockchain::chain::service", "entering InitialBlockDownload phase");
+        assert_eq!(parse_own_node_log(&text).phase.as_deref(), Some("InitialBlockDownload"));
+        // A node that shut itself down first keeps saying why.
+        let mut failed = line("2026-12-02T08:00:00.000000Z", "logos_blockchain::chain::network", "Initial Block Download failed: AllPeersFailed(AllPeersFailed). Initiating graceful shutdown. Retry");
+        failed += &line("2026-12-02T08:00:01.000000Z", "logos_blockchain_node", "Error while awaiting ServiceRunner's JoinHandle: task 1 was cancelled");
+        assert!(parse_own_node_log(&failed).shut_down.is_some());
+    }
+
+    /// The `pow:` section of logos-docs' sample `user_config.yaml` for blockchain module 0.4.0.
+    const CONFIG_0_4: &str = "version: 0.4.0\nnetwork:\n  backend:\n    initial_peers: []\npow:\n  mining:\n    max_threads: 1                   # CPU threads used for mining; null uses one per core\n    max_tickets_per_block: 1\n    start_on_boot: false             # true: start mining each time the node goes Online\n  auto_claim:\n    # Keys that auto-claim pays, each up to its threshold. Empty turns auto-claim off.\n    targets:\n    - public_key: 6f43014a18add18bb1faab059c08500df232d4086162f3a8b944f3f346f9cd18  # PoWClaim\n      threshold: 2000000000          # Balance, in tokens, to pay this key up to\n    tick:                            # Period between claim attempts: unit is seconds or slots\n      unit: seconds\n      value: 10\n# Logs, traces, and metrics.\ntracing:\n  level: INFO\n";
+
+    #[test]
+    fn reads_and_keeps_start_on_boot_in_a_0_4_config() {
+        assert!(config_has_start_on_boot(CONFIG_0_4));
+        assert!(!config_has_start_on_boot(BASECAMP_CONFIG), "0.3.5");
+        assert!(!config_has_start_on_boot("network: {}\n"), "no version: a 0.3.2 config");
+        assert!(config_has_start_on_boot("version: 0.10.1\n"));
+        let settings = parse_pow_settings(CONFIG_0_4).unwrap();
+        assert_eq!(settings.start_on_boot, Some(false));
+        assert_eq!(settings.targets[0].threshold, 2_000_000_000);
+        assert_eq!(parse_pow_settings(BASECAMP_CONFIG).unwrap().start_on_boot, None);
+
+        let dir = std::env::temp_dir().join(format!("prog-tui-pow-0-4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("user_config.yaml");
+        std::fs::write(&config, CONFIG_0_4).unwrap();
+        let key = "6f43014a18add18bb1faab059c08500df232d4086162f3a8b944f3f346f9cd18";
+        let form = |boot: Option<&str>| PowForm {
+            threads: "1".to_owned(),
+            tickets: "1".to_owned(),
+            tick: "10s".to_owned(),
+            targets: format!("{key}=2000000000"),
+            start_on_boot: boot.map(str::to_owned),
+        };
+        // Left alone, or asked as it is: nothing to write, and start_on_boot isn't dropped.
+        assert!(plan_pow(&config, &form(None), None).unwrap().1.is_none());
+        assert!(plan_pow(&config, &form(Some("no")), None).unwrap().1.is_none());
+        // Switched on: only the pow section changes, and the rest of the file stays.
+        let write = plan_pow(&config, &form(Some("yes")), None).unwrap().1.unwrap();
+        assert_eq!(parse_pow_settings(&write.after).unwrap().start_on_boot, Some(true));
+        assert!(write.after.starts_with("version: 0.4.0\nnetwork:"));
+        assert!(write.after.ends_with("# Logs, traces, and metrics.\ntracing:\n  level: INFO\n"));
+        assert!(plan_pow(&config, &form(Some("maybe")), None).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

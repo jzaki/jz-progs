@@ -3,9 +3,11 @@
 The commands from [INTRO.md](../INTRO.md) section 4, in the order you run them. The explanations stay in INTRO.md. prog-tui's `W` runs the same steps.
 
 It assumes the section 1 setup is done, with three checkouts side by side in `logos-repos`:
-- `logos-execution-zone` at **`v0.4.0-rc3`**, the tag lez-programs pins;
-- `lez-programs`;
-- `spel` on its `refactor/lez-v0.4.x` branch, which pins the same tag.
+- `logos-execution-zone` at **`v0.4.1`**;
+- `lez-programs` on its `refactor/lez-v0.4.x` branch (LEZ `v0.4.0-rc6`, whose guests run on v0.4.1);
+- `spel` on its local `lez-v0.4.1` branch: v0.8.0 with its LEZ pins moved to `v0.4.1`. A spel linking an older LEZ signs transactions a v0.4.1 sequencer refuses: since v0.4.1 every signature is bound to the chain's zone.
+
+The RISC Zero toolchain needs r0vm 3.1 (`rzup install r0vm 3.1.0`).
 
 A local sequencer may already be running.
 

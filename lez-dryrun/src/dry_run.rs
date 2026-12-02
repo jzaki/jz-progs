@@ -109,7 +109,7 @@ impl ExecutionEnvironment for DryRun<'_> {
     ) -> Result<Transition, Failure> {
         self.deliveries.push(Delivered {
             receiver: input.receiver,
-            is_authorized: input.is_authorized,
+            is_authorized: input.is_authorized(),
         });
         let program_id = input.receiver.program_account_id;
         if program_id == PROGRAM_LOADER_ACCOUNT_ID {

@@ -46,6 +46,27 @@ impl AccountView {
     }
 }
 
+/// What a block's receipt says of a transaction: whether it applied, and the fee charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    /// `false`: it reverted, and its fee was still charged.
+    pub success: bool,
+    /// The base fee plus the tip.
+    pub fee: u128,
+}
+
+impl Receipt {
+    /// `{"success": true, "fee": {"fee_base": 82328, "tip": 0, ...}}`.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let number = |value: &Value| value.as_u64().map(u128::from).or_else(|| value.as_str()?.parse().ok());
+        let fee = &value["fee"];
+        Some(Self {
+            success: value["success"].as_bool()?,
+            fee: number(&fee["fee_base"]).unwrap_or(0) + number(&fee["tip"]).unwrap_or(0),
+        })
+    }
+}
+
 /// The native token stores a balance as a little-endian u128.
 pub fn decode_u128_le(bytes: &[u8]) -> u128 {
     let mut buf = [0_u8; 16];
@@ -147,6 +168,17 @@ impl Rpc {
         self.call("getLastBlockId", json!([])).await.ok()?.as_u64()
     }
 
+    /// A transaction's receipt (`getTransactionReceipt`), `None` while it isn't in a block.
+    pub async fn receipt(&self, tx_hash: &str) -> anyhow::Result<Option<Receipt>> {
+        let result = self.call("getTransactionReceipt", json!([tx_hash])).await?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        Receipt::from_json(&result)
+            .map(Some)
+            .ok_or_else(|| anyhow!("unexpected getTransactionReceipt result: {result}"))
+    }
+
     /// `None` when the account isn't on chain.
     pub async fn account(&self, account_id: &str) -> anyhow::Result<Option<AccountView>> {
         let result = self.call("getAccount", json!([account_id])).await?;
@@ -162,6 +194,16 @@ impl Rpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_receipt() {
+        // getTransactionReceipt on the public testnet, 2026-12-02.
+        let value = serde_json::json!({"success": true, "fee": {"gas_exec": 9844, "gas_stor": 447, "fee_base": 82328, "tip": 0, "refund": 19688}});
+        assert_eq!(Receipt::from_json(&value), Some(Receipt { success: true, fee: 82_328 }));
+        let reverted = serde_json::json!({"success": false, "fee": {"fee_base": "5", "tip": "2"}});
+        assert_eq!(Receipt::from_json(&reverted), Some(Receipt { success: false, fee: 7 }));
+        assert_eq!(Receipt::from_json(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn parses_account_and_balance() {

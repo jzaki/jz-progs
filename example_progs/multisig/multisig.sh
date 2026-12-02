@@ -169,7 +169,7 @@ act() {
     echo "this call meets the threshold: the action runs now" >&2
     read -r -a extra <<<"$(extras "$action")"
   fi
-  sp send --root "$SEAT" "${extra[@]}" -- "$@"
+  sp send --root "$SEAT" --signer "$SEAT" "${extra[@]}" -- "$@"
 }
 
 placement_variant() { [ "$1" = public ] && echo Public || echo Hidden; }
@@ -177,7 +177,7 @@ placement_variant() { [ "$1" = public ] && echo Public || echo Hidden; }
 cmd=${1:?usage: multisig.sh <command> [args] (see the header)}
 shift
 case $cmd in
-  init-seat) sp send --root "$SEAT" -- init-seat --secret "$(random32)" ;;
+  init-seat) sp send --root "$SEAT" --signer "$SEAT" -- init-seat --secret "$(random32)" ;;
   announce)
     placement=${1:?public or hidden}
     [ "$placement" = public ] || [ "$placement" = hidden ] || die "placement is public or hidden"
@@ -208,7 +208,7 @@ case $cmd in
     threshold=${1:?threshold}; shift
     [ $# -gt 0 ] || die "name the members"
     members=$(for m in "$@"; do member "$m"; done | paste -sd,)
-    sp send --root "$SEAT" -- create --vault "$V" --placement "$(placement_variant "$PLACEMENT")" \
+    sp send --root "$SEAT" --signer "$SEAT" -- create --vault "$V" --placement "$(placement_variant "$PLACEMENT")" \
       --create-key "$CK" --members "$members" --threshold "$threshold" ;;
   fund) current; "$SPEL" transfer --from "$SEAT" --to "$V" --amount "${1:?amount}" ;;
   propose)
@@ -252,7 +252,7 @@ case $cmd in
     [ -z "${1:-}" ] || V=$(account_id "$1")
     successor=$(state "$V" | jq -r '.retired // empty')
     [ -n "$successor" ] || die "vault $V isn't retired"
-    sp send --root "$SEAT" --actor "$successor@native" -- sweep --vault "$V" --create-key "$CK" ;;
+    sp send --root "$SEAT" --signer "$SEAT" --actor "$successor@native" -- sweep --vault "$V" --create-key "$CK" ;;
   post-keys)
     id=$(account_id "${1:?account}")
     "$WALLET" account show-keys --account-id "Private/$id" 2>/dev/null | tail -2 > "$MB/keys.$id"

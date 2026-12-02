@@ -38,7 +38,8 @@ pub(crate) fn run(
     handle_message(&ReceiveInput {
         receiver: payroll(receiver),
         from,
-        is_authorized,
+        // A signature (or a seed for the receiver) grants exactly the receiver.
+        grants: is_authorized.then_some(payroll(receiver)).into_iter().collect(),
         pre_state: ActorState::from(pre),
         message: borsh::to_vec(message).expect("test message encodes"),
     })

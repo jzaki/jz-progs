@@ -6,13 +6,14 @@ use std::{
     fmt::Display,
 };
 
-use lee::{AccountId, PublicExecutionContext, PublicKey, TransactionEntry};
+use lee::{AccountId, Authority, PublicExecutionContext, TransactionEntry};
 use lee_core::{
     RootCall,
     account::Actor,
     execution_state::{ExecutionError, PublicOutcome, WholeExecution},
     native_token::{self, NATIVE_TOKEN_PROGRAM_ID},
     program::PdaSeed,
+    signing_key::SigningKeyState,
 };
 use serde::{Serialize, Serializer};
 
@@ -30,7 +31,7 @@ pub enum Admission {
     OnChain,
     /// It signs, or pays the fee.
     Signer,
-    /// Not on chain; admitted by its public key: one the wallet holds, or one given as `pk:…`.
+    /// Not on chain; admitted by its initial key: one the wallet holds, or one given as `ik:…`.
     Key,
     /// Not on chain; a PDA of `program` for `seed`.
     Pda {
@@ -48,8 +49,8 @@ pub struct Spec {
     pub sign: bool,
     /// The PDA's program and seed, when it's given as `pda:…`.
     pub pda: Option<(AccountId, PdaSeed)>,
-    /// The account's public key, when it's given as `pk:…`.
-    pub key: Option<PublicKey>,
+    /// The account's initial key, when it's given as `ik:…`.
+    pub key: Option<SigningKeyState>,
 }
 
 pub struct Request {
@@ -108,14 +109,16 @@ pub struct Planned {
     #[serde(serialize_with = "display")]
     pub program: AccountId,
     pub root: bool,
+    /// The signature authorizes this actor (`:sign`). Since LEZ v0.4.0 a signature authorizes only
+    /// the actors it marks, so another actor of a signing account doesn't sign.
     pub signs: bool,
     #[serde(serialize_with = "admission_name")]
     pub admission: Admission,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "pda_of")]
     pub pda: Option<(AccountId, PdaSeed)>,
-    /// The public key that admits it, when the wallet doesn't hold it.
+    /// The initial key that admits it, when the wallet doesn't hold it.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "key_of")]
-    pub key: Option<PublicKey>,
+    pub key: Option<SigningKeyState>,
     /// Why it's declared.
     pub why: String,
     /// Why it signs.
@@ -161,11 +164,12 @@ struct Draft<'plan> {
     request: &'plan Request,
     declared: Vec<Actor>,
     why: BTreeMap<Actor, String>,
-    signers: BTreeSet<AccountId>,
-    sign_why: BTreeMap<AccountId, String>,
+    /// The actors the signatures authorize (`Authority::Signer`).
+    signers: BTreeSet<Actor>,
+    sign_why: BTreeMap<Actor, String>,
     evidence: BTreeMap<AccountId, Admission>,
-    /// Public keys given as `pk:…`.
-    keys: BTreeMap<AccountId, PublicKey>,
+    /// Initial keys given as `ik:…`.
+    keys: BTreeMap<AccountId, SigningKeyState>,
     runs: Vec<String>,
 }
 
@@ -195,12 +199,16 @@ impl Plan {
         // `(kind, actor, the rest)`, laid out in columns at the end.
         let mut rows: Vec<(&str, String, String)> = Vec::new();
         for planned in &self.actors {
+            let because = |what: &str| {
+                planned
+                    .signs_because
+                    .as_ref()
+                    .map_or_else(|| what.to_owned(), |because| format!("{what} ({because})"))
+            };
             let admission = match planned.admission {
+                _ if planned.signs => because("signs"),
                 Admission::OnChain => "on chain".to_owned(),
-                Admission::Signer => planned.signs_because.as_ref().map_or_else(
-                    || "signs".to_owned(),
-                    |because| format!("signs ({because})"),
-                ),
+                Admission::Signer => because("its account signs, not for this actor"),
                 Admission::Key => "new: key evidence".to_owned(),
                 Admission::Pda { program, seed } => {
                     format!(
@@ -275,7 +283,7 @@ impl Planned {
             (Admission::Pda { program, seed }, _) if !self.signs => {
                 format!("pda:{program}/0x{}", hex::encode(seed.as_bytes()))
             }
-            (_, Some(key)) if !self.signs => format!("pk:{key}"),
+            (_, Some(key)) if !self.signs => format!("ik:{key}"),
             (
                 Admission::OnChain
                 | Admission::Signer
@@ -316,9 +324,9 @@ impl<'plan> Draft<'plan> {
             && root.pda.is_none()
             && chain.holds_key(root_account);
         if request.sign == Some(true) || root.sign {
-            draft.sign(root_account, "--sign".to_owned());
+            draft.sign(root.actor, "--sign".to_owned());
         } else if hinted {
-            draft.sign(root_account, "the source checks is_authorized".to_owned());
+            draft.sign(root.actor, "the source checks is_authorized".to_owned());
         } else {
             // The dry run finds out whether it has to.
         }
@@ -327,15 +335,15 @@ impl<'plan> Draft<'plan> {
                 draft.declare(spec.actor, "--actor".to_owned());
             }
             if spec.sign {
-                draft.sign(spec.actor.account_id, "--actor …:sign".to_owned());
+                draft.sign(spec.actor, "--actor …:sign".to_owned());
             }
             if let Some((program, seed)) = spec.pda {
                 draft
                     .evidence
                     .insert(spec.actor.account_id, Admission::Pda { program, seed });
             }
-            if let Some(key) = &spec.key {
-                draft.keys.insert(spec.actor.account_id, key.clone());
+            if let Some(key) = spec.key {
+                draft.keys.insert(spec.actor.account_id, key);
                 draft.evidence.insert(spec.actor.account_id, Admission::Key);
             }
         }
@@ -349,16 +357,32 @@ impl<'plan> Draft<'plan> {
         }
     }
 
-    fn sign(&mut self, account: AccountId, why: String) {
-        self.signers.insert(account);
-        self.sign_why.entry(account).or_insert(why);
+    fn sign(&mut self, actor: Actor, why: String) {
+        self.signers.insert(actor);
+        self.sign_why.entry(actor).or_insert(why);
     }
 
-    /// The accounts the transaction's nonces name: the signers and the payer.
+    /// The accounts the transaction's nonces name: the signing actors' accounts and the payer.
     fn authorized(&self) -> BTreeSet<AccountId> {
-        let mut authorized = self.signers.clone();
+        let mut authorized: BTreeSet<AccountId> =
+            self.signers.iter().map(|actor| actor.account_id).collect();
         authorized.insert(self.request.payer);
         authorized
+    }
+
+    /// Each declared actor with what the signatures give it: `Signer` for the ones they mark.
+    fn context(&self) -> PublicExecutionContext {
+        let authority = |actor: &Actor| {
+            if self.signers.contains(actor) {
+                Authority::Signer
+            } else {
+                Authority::None
+            }
+        };
+        PublicExecutionContext::new(
+            self.declared.iter().map(|actor| (*actor, authority(actor))),
+            self.authorized(),
+        )
     }
 
     fn admitted(&self) -> BTreeSet<AccountId> {
@@ -367,15 +391,15 @@ impl<'plan> Draft<'plan> {
         admitted
     }
 
-    /// Whether a delivery that panicked might pass if its receiver signed.
+    /// Whether a delivery that panicked might pass if its receiver signed. A signature marks the
+    /// actor as one the root call holds a grant over; past the root, the program has to attach it.
     fn may_sign(&self, at: Delivered) -> bool {
-        let account = at.receiver.account_id;
-        let root_refused =
-            account == self.request.root.actor.account_id && self.request.sign == Some(false);
+        let root_refused = at.receiver == self.request.root.actor && self.request.sign == Some(false);
         !at.is_authorized
             && !root_refused
-            && !self.signers.contains(&account)
-            && self.chain.holds_key(account)
+            && !self.signers.contains(&at.receiver)
+            && self.declared.contains(&at.receiver)
+            && self.chain.holds_key(at.receiver.account_id)
     }
 
     /// Whether an async destination can be declared: it's on chain, or something admits it.
@@ -438,10 +462,12 @@ impl<'plan> Draft<'plan> {
     fn finish(self, outcome: Result<PublicOutcome, String>, cycles: u64) -> anyhow::Result<Plan> {
         let request = self.request;
         let mut actors = Vec::new();
+        let authorized = self.authorized();
         for &actor in &self.declared {
             let account = actor.account_id;
-            let signs = self.signers.contains(&account) || account == request.payer;
-            let admission = if signs {
+            let signs = self.signers.contains(&actor);
+            let account_signs = authorized.contains(&account);
+            let admission = if account_signs {
                 Admission::Signer
             } else if let Some(&evidence) = self.evidence.get(&account) {
                 evidence
@@ -452,7 +478,7 @@ impl<'plan> Draft<'plan> {
             };
             let signs_because = self
                 .sign_why
-                .get(&account)
+                .get(&actor)
                 .cloned()
                 .or_else(|| (account == request.payer).then(|| "it pays the fee".to_owned()));
             actors.push(Planned {
@@ -468,7 +494,7 @@ impl<'plan> Draft<'plan> {
                     | Admission::Key
                     | Admission::InTransaction => None,
                 },
-                key: self.keys.get(&account).filter(|_| !signs).cloned(),
+                key: self.keys.get(&account).filter(|_| !account_signs).copied(),
                 why: self.why.get(&actor).cloned().unwrap_or_default(),
                 signs_because,
             });
@@ -536,11 +562,10 @@ impl<'plan> Draft<'plan> {
 /// Dry-runs `request` until nothing is missing, or something can't be fixed.
 pub fn plan(chain: &Chain, request: &Request) -> anyhow::Result<Plan> {
     let mut draft = Draft::new(chain, request);
-    let mut sign_attempt: Option<(AccountId, String)> = None;
+    let mut sign_attempt: Option<(Actor, String)> = None;
     for _ in 0..MAX_RUNS {
         let mut env = DryRun::new(chain, request.budget, draft.admitted());
-        let context =
-            PublicExecutionContext::new(draft.declared.iter().copied(), draft.authorized());
+        let context = draft.context();
         let root = RootCall {
             to: request.root.actor,
             message: request.message.clone(),
@@ -567,24 +592,23 @@ pub fn plan(chain: &Chain, request: &Request) -> anyhow::Result<Plan> {
             }
             Err(Failure::Guest(message)) => {
                 let at = last.ok_or_else(|| anyhow::anyhow!("{message}"))?;
-                let account = at.receiver.account_id;
                 let first_line = message.lines().next().unwrap_or_default().to_owned();
-                if sign_attempt.as_ref() == Some(&(account, message.clone())) {
+                if sign_attempt.as_ref() == Some(&(at.receiver, message.clone())) {
                     // Signing didn't change what it panics on: it wasn't for want of a signature.
-                    draft.signers.remove(&account);
-                    draft.sign_why.remove(&account);
+                    draft.signers.remove(&at.receiver);
+                    draft.sign_why.remove(&at.receiver);
                     draft.runs.push(format!(
                         "{} panics the same signed: a signature isn't what's missing",
                         draft.actor(at.receiver)
                     ));
                 } else if draft.may_sign(at) {
                     draft.runs.push(format!(
-                        "{} panics unsigned ({first_line}): try with {} signing",
+                        "{} panics unsigned ({first_line}): try with {} signing for it",
                         draft.actor(at.receiver),
-                        short(account)
+                        short(at.receiver.account_id)
                     ));
-                    draft.sign(account, format!("unsigned, it panics: {first_line}"));
-                    sign_attempt = Some((account, message));
+                    draft.sign(at.receiver, format!("unsigned, it panics: {first_line}"));
+                    sign_attempt = Some((at.receiver, message));
                     continue;
                 } else {
                     // Its receiver can't sign, or already does: the panic is the answer.
@@ -636,7 +660,7 @@ pub fn plan(chain: &Chain, request: &Request) -> anyhow::Result<Plan> {
                                 "drop --leave-pending to deliver it in this transaction"
                             } else {
                                 "it can't be declared either (it isn't on chain and the wallet \
-                                 has no key for it): give its public key as --actor pk:<hex>"
+                                 has no key for it): give its initial key as --actor ik:<hex>"
                             };
                             let error = format!(
                                 "{} sends an async message to {to}, which can't wait in the \
@@ -736,7 +760,10 @@ fn actor_of<S: Serializer>(actor: &Actor, serializer: S) -> Result<S::Ok, S::Err
     clippy::ref_option,
     reason = "serde's serialize_with passes the field by reference"
 )]
-fn key_of<S: Serializer>(key: &Option<PublicKey>, serializer: S) -> Result<S::Ok, S::Error> {
+fn key_of<S: Serializer>(
+    key: &Option<SigningKeyState>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     match key {
         Some(key) => serializer.collect_str(key),
         None => serializer.serialize_none(),

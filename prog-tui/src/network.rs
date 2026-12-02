@@ -17,7 +17,8 @@
 //! ```
 //!
 //! Each sequencer is one choice in the selector. An address without a port gets the sequencer's
-//! default RPC port, 3040; one without a scheme gets `http://`. `channel_id` is optional: a client
+//! default RPC port, 3040, unless it's an `https://` URL, which keeps HTTPS's own (443), as a public
+//! endpoint such as `https://testnet.lez.logos.co` does; one without a scheme gets `http://`. `channel_id` is optional: a client
 //! doesn't need it (the wallet only talks to the sequencer's RPC), but when it's given, prog-tui
 //! checks it against the sequencer's `getChannelId`, so a wrong address shows up at once.
 //! `poll_timeout` is optional too: the wallet's `seq_poll_timeout` on this network (see
@@ -164,7 +165,8 @@ fn is_duration(text: &str) -> bool {
 }
 
 /// `10.0.0.7` → `http://10.0.0.7:3040`; `10.0.0.7:3041` → `http://10.0.0.7:3041`; a URL as given,
-/// with the default port added when it has none.
+/// with the sequencer's default port added when it has none, except an `https://` one, which keeps
+/// HTTPS's own.
 pub fn rpc_url(address: &str) -> anyhow::Result<String> {
     let address = address.trim().trim_end_matches('/');
     anyhow::ensure!(!address.is_empty(), "an empty sequencer address");
@@ -178,7 +180,7 @@ pub fn rpc_url(address: &str) -> anyhow::Result<String> {
         Some((_, port)) => port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty(),
         None => false,
     };
-    Ok(if has_port {
+    Ok(if has_port || scheme == "https" {
         format!("{scheme}://{rest}")
     } else {
         format!("{scheme}://{rest}:{DEFAULT_RPC_PORT}")
@@ -195,6 +197,11 @@ mod tests {
         assert_eq!(rpc_url("10.0.0.7:3041").unwrap(), "http://10.0.0.7:3041");
         assert_eq!(rpc_url("http://seq.example").unwrap(), "http://seq.example:3040");
         assert_eq!(rpc_url("https://seq.example:443/").unwrap(), "https://seq.example:443");
+        // A public https endpoint is on HTTPS's port, not the sequencer's.
+        assert_eq!(
+            rpc_url("https://testnet.lez.logos.co").unwrap(),
+            "https://testnet.lez.logos.co"
+        );
         assert!(rpc_url("ws://x").is_err());
         assert!(rpc_url(" ").is_err());
     }

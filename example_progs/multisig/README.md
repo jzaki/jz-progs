@@ -50,11 +50,11 @@ cargo build --release -p multisig-methods              # the guest, local RISC Z
 # -> target/riscv-guest/multisig-methods/multisig-guest/riscv32im-risc0-zkvm-elf/release/multisig.bin
 ```
 
-`Cargo.lock`, `rust-toolchain.toml` (Rust 1.94.0) and the lints come from payroll, which takes them from lez-programs. `lee_core` comes from git tag `v0.4.0-rc3`. There are no other dependencies: both hashes use `AccountId::blinded`'s domain-separated SHA-256.
+`Cargo.lock`, `rust-toolchain.toml` (Rust 1.94.0) and the lints come from payroll, which takes them from lez-programs. `lee_core` comes from git tag `v0.4.1`. There are no other dependencies: both hashes use `AccountId::blinded`'s domain-separated SHA-256.
 
 ## Run it on a chain
 
-[`multisig.sh`](multisig.sh) drives it with **spel's private calls** (spel branch `feat/private-calls`) and LEZ's wallet CLI. It keeps only the multisig's own client logic: the mailbox, each member's record of their vault, following a rotation, and checking a successor before approving. Everything sent goes through `spel send`, `spel transfer` and `spel pda`. It needs spel built at `../../../spel` and [`lez-devtools`](../../lez-devtools/README.md); the IDL is `multisig-idl.json` (`spel generate-idl core --message Message --state VaultState`).
+[`multisig.sh`](multisig.sh) drives it with **spel's private calls** (spel v0.8.0, on the local branch `lez-v0.4.1` that pins LEZ v0.4.1) and LEZ's wallet CLI. It keeps only the multisig's own client logic: the mailbox, each member's record of their vault, following a rotation, and checking a successor before approving. Everything sent goes through `spel send`, `spel transfer` and `spel pda`. It needs spel built at `../../../spel` and [`lez-devtools`](../../lez-devtools/README.md); the IDL is `multisig-idl.json` (`spel generate-idl core --message Message --state VaultState`).
 
 **Each member runs it with their own wallet** (`LEE_WALLET_HOME_DIR`, `LEE_WALLET_PASSWORD`), with `PROGRAM_MULTISIG`, `MULTISIG_ME` (their mailbox name) and `MULTISIG_MAILBOX` set. Their seat is the wallet's private account `seat`.
 
@@ -68,7 +68,7 @@ Group secrets travel sealed: `wallet group invite` / `join`. Each member's recor
 
 | Command | What it does, through spel |
 |---|---|
-| `init-seat` | `send --root seat -- init-seat --secret <random>` |
+| `init-seat` | `send --root seat --signer seat -- init-seat --secret <random>` (every `send` signs for the seat: since spel v0.8.0 only a signer authorizes) |
 | `announce public\|hidden` | posts a fresh `create_key` |
 | `pseudonym` | `seat.blinded(AccountId(secret).blinded(create_key))` with two `spel blind`s, the secret read from the seat (`spel inspect seat`) |
 | `sealing-key` | posts `lez-devtools sealing-key` |
@@ -82,6 +82,13 @@ Group secrets travel sealed: `wallet group invite` / `join`. Each member's recor
 | `post-keys <account>`, `show`, `audit …` | |
 
 Commands follow a hidden vault's rotation first, if this wallet holds the new group's secret.
+
+### Tested again 2026-12-01
+
+On LEZ v0.4.1 with spel's `lez-v0.4.1` branch, one fresh chain, wallets alice, bob, carol and dave, each seat funded with `spel transfer --to keys:<file>` and collected with `wallet pending receive --position <n>` (it pays its fee from the credit):
+- **Hidden vault, 2-of-3** (group g1): `fund 1000000`; alice proposed 123,457 to dave; her second approval was refused in simulation; bob's ran the sealed payout, leaving 876,543, and dave collected it from a blinded alias. **Remove carol with rotation** (group g2, shared with bob only): carol's script refused to approve; bob's approval retired generation 0 and moved its 876,543 to generation 1 (2-of-2: alice, bob) in one transaction; carol sees generation 0 retired, balance 0.
+- **Public vault, 2-of-3:** `fund 2000000`; 271,828 to dave's private seat with a recovery binding (alice proposed, carol approved), leaving 1,728,172; dave collected it.
+- `audit`: 123457, 876543 and 1000000 not found; 271828 (the public vault's payout) found.
 
 ### Tested 2026-11-20
 

@@ -42,9 +42,6 @@ name = "multisig"
 path = "src/bin/multisig.rs"
 
 [dependencies]
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
-risc0-zkvm = { version = "=3.0.5", default-features = false }
-# The risc0 guest toolchain ships rustc 1.88; ruint 1.18+ needs 1.90. Same pin as lez-programs'
-# guests.
-ruint = { version = "=1.17.0", default-features = false }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+risc0-zkvm = { version = "=3.1.0", default-features = false }
 multisig_program = { path = "../..", package = "multisig_program" }

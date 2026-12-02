@@ -25,7 +25,7 @@ use crate::{
     lez_call::Seed,
     network::Network,
     programs::{Guest, Programs, ProgramsInfo, programs_info, relative, state_type},
-    rpc::{AccountView, Rpc, describe_bytes, unhex},
+    rpc::{AccountView, Receipt, Rpc, describe_bytes, unhex},
     sequencer::{self, SeqStatus, StopTarget},
     spel::{self, SpelCall},
     state::{Deployment, Origin},
@@ -675,13 +675,12 @@ pub async fn reset(ctx: &mut Ctx, stop: Option<StopTarget>) -> anyhow::Result<()
     start_sequencer(ctx).await
 }
 
-/// `wallet check-health` (creates the wallet on first run), then imports the two test accounts.
-/// The genesis-funded test accounts' keys, as `just wallet-import-test-accounts` imports them. The
-/// local chain and LEZ's docker devnet both fund them at genesis. Public test keys: never use them
-/// on a chain that matters.
-const TEST_ACCOUNT_KEYS: [&str; 2] = [
-    "7f273098f25b71e6c005a9519f2678da8d1c7f01f6a27778e2d9948abdf901fb",
-    "f434f8741720014586ae43356d2aec6257da086222f604ddb75d69733b86fc4c",
+/// The genesis-funded test accounts' secrets, as `just wallet-import-test-accounts` imports them
+/// (LEZ v0.4.1). The local chain and LEZ's docker devnet both fund them at genesis. Public test
+/// keys: never use them on a chain that matters.
+const TEST_ACCOUNT_SECRETS: [&str; 2] = [
+    "10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d",
+    "717940b1cc55e5d6b2066dbf1d9a3f26f212f4db08d02388177fcfedd8a9be1b",
 ];
 
 /// `wallet check-health` (creates the wallet on first run), then imports the two test accounts.
@@ -692,9 +691,9 @@ pub async fn wallet_init(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The wallet reads the new storage's password from `LEE_WALLET_PASSWORD`, set by `command`.
     let command = ctx.wallet(&["check-health"]);
     ctx.run_ok("wallet check-health", command).await?;
-    for key in TEST_ACCOUNT_KEYS {
-        let command = ctx.wallet(&["account", "import", "public", "--private-key", key]);
-        ctx.run_ok("wallet account import public --private-key <test key>", command)
+    for secret in TEST_ACCOUNT_SECRETS {
+        let command = ctx.wallet(&["account", "import", "public", "--secret", secret]);
+        ctx.run_ok("wallet account import public --secret <test secret>", command)
             .await?;
     }
     Ok(())
@@ -773,13 +772,15 @@ pub async fn deploy(ctx: &mut Ctx, guest: &Guest, payer: &str) -> anyhow::Result
 }
 
 /// `spel deploy`: it makes the header and segment accounts itself, saving them to the wallet
-/// before uploading, and returns the program's id.
+/// before uploading, and returns the program's id. `--no-save`: prog-tui keeps the id itself, so
+/// spel writes no `spel.toml`.
 async fn spel_deploy(ctx: &mut Ctx, guest: &Guest, payer: &str) -> anyhow::Result<String> {
     let args = [
         "deploy".to_owned(),
         guest.bin.display().to_string(),
         "--fee-payer".to_owned(),
         payer.to_owned(),
+        "--no-save".to_owned(),
     ];
     let command = ctx.tool(&SPEL, &args)?;
     let output = ctx.run_ok(&format!("spel deploy {}", guest.name), command).await?;
@@ -913,22 +914,6 @@ impl Planned {
     }
 }
 
-/// Whether LEZ's wallet has `program call` (PR #989, after v0.4.0-rc3), which sends a jz
-/// guest's call.
-async fn wallet_can_call(ctx: &mut Ctx) -> bool {
-    let command = ctx.wallet(&["program", "call", "--help"]);
-    ctx.run_quiet("wallet program call --help", command)
-        .await
-        .is_ok_and(|output| output.ok)
-}
-
-/// Why a jz guest's call can't be sent with this wallet.
-const NO_PROGRAM_CALL: [&str; 3] = [
-    "✗ not sendable: this LEZ wallet has no `program call` (PR #989, merged after v0.4.0-rc3).",
-    "  The plan above stands; sending it needs a LEZ checkout whose wallet has `program call`.",
-    "  lez-programs' programs (token, nft) don't need it: they're called with spel.",
-];
-
 /// What `prepare` found: the plan's text, and the call when it can be sent.
 pub struct Prepared {
     pub lines: Vec<String>,
@@ -1007,12 +992,6 @@ pub async fn prepare(ctx: &mut Ctx, request: &CallRequest) -> anyhow::Result<Pre
             changes: Vec::new(),
             pdas: Vec::new(),
         };
-        let mut lines = lines;
-        if !wallet_can_call(ctx).await {
-            lines.push(String::new());
-            lines.extend(NO_PROGRAM_CALL.map(str::to_owned));
-            return Ok(Prepared { lines, call: None });
-        }
         return Ok(Prepared {
             lines,
             call: Some(call),
@@ -1113,10 +1092,6 @@ pub async fn prepare(ctx: &mut Ctx, request: &CallRequest) -> anyhow::Result<Pre
         .collect();
     let wallet_args = strings(&plan["wallet_args"]);
     lines.push(String::new());
-    if !wallet_can_call(ctx).await {
-        lines.extend(NO_PROGRAM_CALL.map(str::to_owned));
-        return Ok(Prepared { lines, call: None });
-    }
     lines.extend(wallet_dry_run(ctx, &wallet_args).await);
     let call = PlannedCall {
         name: request.name.clone(),
@@ -1219,6 +1194,69 @@ pub async fn spel_plan(ctx: &mut Ctx, title: String, call: SpelCall) -> anyhow::
     Ok(())
 }
 
+/// What the wallet (and spel, through it) prints when it stops waiting for a sent transaction.
+const NOT_FOUND_IN_BLOCKS: &str = "Transaction not found in preconfigured amount of blocks";
+
+/// How long to keep asking for a receipt after the wallet stopped waiting.
+const LATE_RECEIPT_WAIT: Duration = Duration::from_mins(10);
+
+/// The hash of a transaction the wallet sent but stopped waiting for: `output` says it wasn't
+/// found within the blocks the wallet waits (`seq_tx_poll_max_blocks`), and names a 64-hex hash
+/// (`Submitted <hash>`, `Transaction hash is <hash>`, `❌ <hash> was not included`). The last one
+/// named, so a deploy's last transaction rather than its first.
+pub fn timed_out_tx(output: &str) -> Option<String> {
+    if !output.contains(NOT_FOUND_IN_BLOCKS) {
+        return None;
+    }
+    output
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|word| word.len() == 64)
+        .last()
+        .map(str::to_ascii_lowercase)
+}
+
+/// When the wallet stopped waiting, asks the sequencer for the transaction's receipt until it
+/// shows or [`LATE_RECEIPT_WAIT`] passes. On a slow chain a transaction can land after the
+/// wallet gave up: that's not a failure. `None` when `output` isn't that case.
+async fn late_receipt(ctx: &mut Ctx, output: &str) -> Option<anyhow::Result<Option<Receipt>>> {
+    let hash = timed_out_tx(output)?;
+    ctx.log(format!(
+        "the wallet stopped waiting for {}…; asking the sequencer for its receipt (up to {} min)",
+        &hash[..8],
+        LATE_RECEIPT_WAIT.as_secs() / 60
+    ));
+    let deadline = Instant::now() + LATE_RECEIPT_WAIT;
+    loop {
+        match ctx.rpc.receipt(&hash).await {
+            Ok(Some(receipt)) => return Some(Ok(Some(receipt))),
+            Ok(None) if Instant::now() < deadline => {}
+            Ok(None) => {
+                ctx.log(format!(
+                    "{hash} is still not in a block; it may yet land (getTransactionReceipt)"
+                ));
+                return Some(Ok(None));
+            }
+            Err(error) => return Some(Err(error)),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+/// Logs a late receipt and turns it into the call's outcome: `Ok` when it applied.
+fn late_outcome(ctx: &mut Ctx, what: &str, receipt: anyhow::Result<Option<Receipt>>) -> anyhow::Result<()> {
+    match receipt? {
+        Some(Receipt { success: true, fee }) => {
+            ctx.log(format!("✓ {what} landed late, in a block: applied (fee {fee})"));
+            Ok(())
+        }
+        Some(Receipt { success: false, fee }) => {
+            ctx.log(format!("✗ {what} landed late, in a block, but reverted (fee {fee} charged)"));
+            bail!("{what} reverted")
+        }
+        None => bail!("{what} wasn't in a block within the wait; it may still land"),
+    }
+}
+
 /// Sends a lez-programs program's call with `spel send`. spel simulates it first and sends
 /// nothing that would be refused; once it's included, it prints each declared actor that changed.
 pub async fn spel_call(ctx: &mut Ctx, call: &SpelCall) -> anyhow::Result<()> {
@@ -1231,6 +1269,10 @@ pub async fn spel_call(ctx: &mut Ctx, call: &SpelCall) -> anyhow::Result<()> {
         .await?;
     if output.ok {
         return Ok(());
+    }
+    // spel stopped waiting, but the call may have landed since.
+    if let Some(receipt) = late_receipt(ctx, &output.out).await {
+        return late_outcome(ctx, &format!("the call to {}", call.name), receipt);
     }
     // spel exits with EXIT_NO_CHANGE for a refusal in simulation (nothing sent) and for an
     // included call that changed nothing; anything else is a failure to send.
@@ -1271,8 +1313,15 @@ pub async fn call(ctx: &mut Ctx, call: &PlannedCall) -> anyhow::Result<()> {
     let log_offset = sequencer::log_len(&ctx.state_dir);
     let managed = sequencer::managed_pgid(&ctx.state_dir).is_some();
     let command = ctx.wallet(&call.wallet_args.iter().map(String::as_str).collect::<Vec<_>>());
-    ctx.run_ok(&format!("wallet program call ({})", call.name), command)
-        .await?;
+    let label = format!("wallet program call ({})", call.name);
+    let output = ctx.run(&label, command).await?;
+    if !output.ok {
+        // The wallet stopped waiting, but the call may have landed since.
+        match late_receipt(ctx, &output.out).await {
+            Some(receipt) => late_outcome(ctx, &format!("the call to {}", call.name), receipt)?,
+            None => bail!("`{label}` failed"),
+        }
+    }
     for (id, pda) in &call.pdas {
         ctx.send(Msg::Watch(id.clone(), format!("PDA of {}", call.name), pda.clone()));
     }
@@ -1379,13 +1428,13 @@ async fn balance(rpc: &Rpc, id: &str) -> anyhow::Result<Option<u128>> {
 }
 
 /// Sends `amount` of the native token with `wallet auth-transfer send`, then checks both balances.
-/// A recipient given by its public key goes out with `--to-pk`, so it needn't be on chain or in
-/// the wallet.
+/// A recipient given by its initial key goes out with `--to-initial-key`, so it needn't be on
+/// chain or in the wallet.
 pub async fn transfer(ctx: &mut Ctx, from: &str, to: &Recipient, amount: u128) -> anyhow::Result<()> {
     let by_key = matches!(to, Recipient::Key { .. });
     let to_arg = match to {
         Recipient::Id(id) => ["--to".to_owned(), format!("Public/{id}")],
-        Recipient::Key { pk, .. } => ["--to-pk".to_owned(), pk.clone()],
+        Recipient::Key { key, .. } => ["--to-initial-key".to_owned(), key.clone()],
     };
     let to = to.id();
     if from == to {
@@ -1418,10 +1467,10 @@ pub async fn transfer(ctx: &mut Ctx, from: &str, to: &Recipient, amount: u128) -
     if recipient_before.is_none() && !in_wallet(to) && !by_key {
         // The engine only runs an actor on an account that is on chain, signs, or comes with
         // evidence; the wallet can only give evidence for accounts it holds keys for, or whose
-        // public key it's given.
+        // initial key it's given.
         bail!(
-            "{} isn't on chain and isn't in this wallet: an unused account needs its public key \
-             (enter the 64-hex pk as `to`)",
+            "{} isn't on chain and isn't in this wallet: an unused account needs its initial key \
+             (enter the 66-hex initial key as `to`)",
             short(to)
         );
     }
@@ -1440,12 +1489,17 @@ pub async fn transfer(ctx: &mut Ctx, from: &str, to: &Recipient, amount: u128) -
         "--amount",
         &amount_text,
     ]);
-    let via = if by_key { " (by pk)" } else { "" };
-    ctx.run_ok(
-        &format!("wallet auth-transfer send {amount} {} → {}{via}", short(from), short(to)),
-        command,
-    )
-    .await?;
+    let via = if by_key { " (by initial key)" } else { "" };
+    let label = format!("wallet auth-transfer send {amount} {} → {}{via}", short(from), short(to));
+    let output = ctx.run(&label, command).await?;
+    if !output.ok {
+        // The wallet stopped waiting, but the transfer may have landed since: then the
+        // balances below say what it did.
+        match late_receipt(ctx, &output.out).await {
+            Some(receipt) => late_outcome(ctx, "the transfer", receipt)?,
+            None => bail!("`{label}` failed"),
+        }
+    }
 
     // The credit is an async message: give it up to a minute to land.
     let deadline = Instant::now() + Duration::from_mins(1);
@@ -1480,23 +1534,25 @@ pub async fn transfer(ctx: &mut Ctx, from: &str, to: &Recipient, amount: u128) -
     }
 }
 
-/// A transfer's recipient: an account id, or a public account's public key (32 bytes of hex, as
-/// `wallet account get --keys` prints it). Only a key lets an unused account outside this wallet
-/// receive: the wallet sends it with `--to-pk`, as the evidence that names the account.
+/// A transfer's recipient: an account id, or a public account's initial key (33 bytes of hex, as
+/// `wallet account get --keys` prints it after `initial key`). Only the key lets an unused account
+/// outside this wallet receive: the wallet sends it with `--to-initial-key`, as the evidence that
+/// names the account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recipient {
     Id(String),
-    Key { pk: String, id: String },
+    Key { key: String, id: String },
 }
 
 impl Recipient {
-    /// 64 hex characters (optionally `0x`) are a public key; anything else is an account id.
-    /// The two can't be confused: base58 of 32 bytes is at most 44 characters.
+    /// 66 hex characters (optionally `0x`) of a Schnorr initial key are a key; anything else is an
+    /// account id. The two can't be confused: base58 of 32 bytes is at most 44 characters.
     pub fn parse(text: &str) -> Self {
         let text = text.trim();
         let hex = text.strip_prefix("0x").unwrap_or(text).to_ascii_lowercase();
-        match crate::rpc::unhex(&hex).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()) {
-            Some(pk) => Self::Key { id: public_account_id(&pk), pk: hex },
+        let key = crate::rpc::unhex(&hex).and_then(|bytes| <[u8; 33]>::try_from(bytes).ok());
+        match key.and_then(|key| public_account_id(&key)) {
+            Some(id) => Self::Key { id, key: hex },
             None => Self::Id(bare_account_id(text).to_owned()),
         }
     }
@@ -1508,15 +1564,21 @@ impl Recipient {
     }
 }
 
-/// `AccountId::from(&PublicKey)` (`lee/state_machine/src/signature/public_key.rs`):
-/// `SHA-256(PREFIX ‖ pk)`, as base58.
-pub fn public_account_id(pk: &[u8; 32]) -> String {
+/// `AccountId::for_initial_key` (`lee/state_machine/core/src/account.rs`) for a borsh
+/// `SigningKeyState` (a key-type byte, then the 32-byte key commitment):
+/// `SHA-256(PUBLIC_PREFIX ‖ SHA-256(SCHNORR_PREFIX ‖ commitment))`, as base58. `None` for a key type
+/// other than Schnorr (0), the only one an account starts with.
+pub fn public_account_id(initial_key: &[u8; 33]) -> Option<String> {
     use sha2::{Digest as _, Sha256};
-    const PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00";
-    let mut hasher = Sha256::new();
-    hasher.update(PREFIX);
-    hasher.update(pk);
-    bs58::encode(hasher.finalize()).into_string()
+    const PUBLIC_PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/\x00\x00\x00\x00\x00";
+    const SCHNORR_PREFIX: &[u8; 32] = b"/LEE/v0.3/AccountId/Public/Schn/";
+    let (key_type, commitment) = initial_key.split_first()?;
+    if *key_type != 0 {
+        return None;
+    }
+    let key_hash = Sha256::new().chain_update(SCHNORR_PREFIX).chain_update(commitment).finalize();
+    let id = Sha256::new().chain_update(PUBLIC_PREFIX).chain_update(key_hash).finalize();
+    Some(bs58::encode(id).into_string())
 }
 
 /// An account id as typed: trimmed, with an optional `Public/` prefix removed.
@@ -1711,15 +1773,40 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_transaction_the_wallet_stopped_waiting_for() {
+        // spel send on the public testnet, 2026-12-02.
+        let spel = "Fee payer: jz-test (BRuF2FQCYEpuJPNjLhRK1p43uK5HunbvRShkpuZzNfYS)\n\
+            Submitted 06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa, waiting for a block...\n\
+            \u{274c} 06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa was not included: \
+            Transaction not found in preconfigured amount of blocks\n";
+        assert_eq!(
+            timed_out_tx(spel).as_deref(),
+            Some("06b02d7fd90429fc29e7a1bbce5bf6255c0a0557de76408c4523cac4df69e4aa")
+        );
+        // A deploy: the last hash named is the one that timed out.
+        let deploy = "Transaction hash is BCBE423A6499B568392ACFB0554F243495D9A48F8C059E9861FCE74A8B29CB79\n\
+            Transaction hash is 1111111111111111111111111111111111111111111111111111111111111111\n\
+            Error: segment 1 transaction did not finalize\nCaused by:\n    \
+            Transaction not found in preconfigured amount of blocks\n";
+        assert_eq!(timed_out_tx(deploy).as_deref(), Some(&"1".repeat(64)[..]));
+        // Any other failure isn't this case, and an account id isn't a hash.
+        assert_eq!(timed_out_tx("Refused in simulation, so not sent: no"), None);
+        assert_eq!(timed_out_tx(&format!("{NOT_FOUND_IN_BLOCKS}: Public/BRuF2FQC")), None);
+    }
+
+    #[test]
     fn parses_a_recipient_by_key() {
-        // From `wallet account new public`: "account_id Public/2iLg… With pk 0f8d…".
-        let pk = "0f8dd67e32040669f1f1471a762bacc8bef3e124959b3503b3f4a3d6ca7dbe21";
-        let id = "2iLgotABUSD6YSHvcgDiAfXGZijRfrKTPx6RTScphkTQ";
-        let key = Recipient::Key { pk: pk.to_owned(), id: id.to_owned() };
-        assert_eq!(Recipient::parse(pk), key);
-        assert_eq!(Recipient::parse(&format!(" 0x{} ", pk.to_ascii_uppercase())), key);
+        // lee_core's `an_initial_key_gives_its_account_id`: Schnorr, commitment [7; 32].
+        let initial = format!("00{}", "07".repeat(32));
+        let id = "N2k68narJVM21VGmt8V6nM5o9E38ASXxAwvLZzt7XjE";
+        let key = Recipient::Key { key: initial.clone(), id: id.to_owned() };
+        assert_eq!(Recipient::parse(&initial), key);
+        assert_eq!(Recipient::parse(&format!(" 0x{} ", initial.to_ascii_uppercase())), key);
         assert_eq!(Recipient::parse(&format!("Public/{id}")), Recipient::Id(id.to_owned()));
-        assert_eq!(Recipient::parse(&pk[..62]), Recipient::Id(pk[..62].to_owned()));
+        // 32 bytes (the old pk) and an unknown key type aren't initial keys.
+        assert_eq!(Recipient::parse(&initial[2..]), Recipient::Id(initial[2..].to_owned()));
+        let other = format!("01{}", "07".repeat(32));
+        assert_eq!(Recipient::parse(&other), Recipient::Id(other.clone()));
     }
 
     #[test]

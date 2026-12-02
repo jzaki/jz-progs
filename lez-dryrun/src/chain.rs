@@ -11,8 +11,9 @@ use anyhow::Context as _;
 use lee::{AccountId, program::Program};
 use lee_core::{
     account::{Account, Actor, ActorState},
-    program::{MAX_PROGRAM_SEGMENTS, PROGRAM_LOADER_ACCOUNT_ID, ProgramHeader, ProgramSegment},
+    program::{PROGRAM_LOADER_ACCOUNT_ID, ProgramHeader},
 };
+use program_loader_core::{LoaderActorState as _, MAX_PROGRAM_SEGMENTS, ProgramSegment};
 use sequencer_service_rpc::{RpcClient as _, SequencerClient, SequencerClientBuilder};
 use tokio::runtime::Runtime;
 

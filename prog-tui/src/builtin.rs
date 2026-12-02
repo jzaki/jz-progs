@@ -1,28 +1,23 @@
 //! The programs that are part of LEZ itself, and their addresses.
 //!
-//! Two sit at fixed addresses (`lee/state_machine/core/src`): the native token (`[0; 32]`) and the
-//! program loader (`[0xFE; 32]`). Both are run by the engine rather than interpreted from a guest.
-//! The rest are guests in `lez/programs/`, at `SHA-256(PREFIX ‖ name)`, which is
-//! `AccountId::from_builtin_program_name`. The standalone dev chain deploys only some of them.
+//! Three sit at fixed addresses (`lee/state_machine/core/src`): the native token (`[0; 32]`) and
+//! the program loader (`[0xFE; 32]`), both run by the engine rather than interpreted from a guest,
+//! and the `system_upgrader` guest (`[0xFD; 32]`). The other system programs are guests in
+//! `lez/programs/`, each at the `system_upgrader`'s PDA for its name
+//! (`AccountId::from_system_program_name`), which upgrades them in place.
 
 use sha2::{Digest as _, Sha256};
 
-/// `BUILTIN_PROGRAM_NAME_PREFIX` in `lee/state_machine/core/src/program/mod.rs`.
-const NAME_PREFIX: &[u8; 32] = b"/LEE-BuiltinProgram/v1/AccountId";
+/// `SYSTEM_PROGRAM_SEED_PREFIX` in `PdaSeed::for_system_program`
+/// (`lee/state_machine/core/src/program/mod.rs`).
+const SYSTEM_SEED_PREFIX: &[u8; 32] = b"/LEE/SystemUpgrader/v1/Name\x00\x00\x00\x00\x00";
 
-/// The `*_NAME` constants in `lez/programs/*/core/src/lib.rs`.
-const GUEST_NAMES: [&str; 10] = [
-    "clock",
-    "fee",
-    "bridge",
-    "bridge_lock",
-    "cross_zone_inbox",
-    "cross_zone_outbox",
-    "ping_sender",
-    "ping_receiver",
-    "sequencer_stake",
-    "wrapped_token",
-];
+/// `SYSTEM_UPGRADER_ACCOUNT_ID`: the `system_upgrader` program, and the owner of every other
+/// system program's address.
+const SYSTEM_UPGRADER: [u8; 32] = [0xFD; 32];
+
+/// The `*_NAME` constants (`SystemProgramName`) in `lez/programs/*/core/src/lib.rs`.
+const GUEST_NAMES: [&str; 4] = ["clock", "fee", "bridge", "sequencer_stake"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Builtin {
@@ -43,11 +38,17 @@ pub fn program_loader_id() -> String {
     bs58::encode([0xFE_u8; 32]).into_string()
 }
 
+/// `AccountId::from_system_program_name`: the `system_upgrader`'s public PDA whose seed is
+/// `SHA-256(SYSTEM_SEED_PREFIX ‖ name)`, the name zero-padded to 32 bytes (`SystemProgramName`).
 fn named_id(name: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(NAME_PREFIX);
-    hasher.update(name.as_bytes());
-    bs58::encode(hasher.finalize()).into_string()
+    let mut padded = [0_u8; 32];
+    padded[..name.len()].copy_from_slice(name.as_bytes());
+    let seed: [u8; 32] = Sha256::new()
+        .chain_update(SYSTEM_SEED_PREFIX)
+        .chain_update(padded)
+        .finalize()
+        .into();
+    public_pda(&SYSTEM_UPGRADER, &seed)
 }
 
 /// `CLOCK_PROGRAM_ACCOUNT_ID` in `lez/programs/clock/core/src/lib.rs`: the account that holds the
@@ -87,12 +88,18 @@ pub fn builtins() -> Vec<Builtin> {
             engine: true,
             origin: "fixed address: 32 bytes of 0xFE (PROGRAM_LOADER_ACCOUNT_ID). Stores deployed programs as header and segment accounts; run by the engine, not a guest",
         },
+        Builtin {
+            name: "system_upgrader",
+            id: bs58::encode(SYSTEM_UPGRADER).into_string(),
+            engine: false,
+            origin: "fixed address: 32 bytes of 0xFD (SYSTEM_UPGRADER_ACCOUNT_ID). A guest in lez/programs/ that upgrades the other system programs in place, on the sequencer committee's approval",
+        },
     ];
     all.extend(GUEST_NAMES.iter().map(|name| Builtin {
         name,
         id: named_id(name),
         engine: false,
-        origin: "a guest in lez/programs/, at SHA-256(\"/LEE-BuiltinProgram/v1/AccountId\" + name). The dev chain deploys only some of them",
+        origin: "a guest in lez/programs/, at system_upgrader's PDA for its name (AccountId::from_system_program_name)",
     }));
     all
 }
@@ -111,36 +118,41 @@ mod tests {
     }
 
     #[test]
-    fn named_addresses_match_the_live_chain() {
-        // Computed independently, and each exists on the running dev chain via `getAccount`.
+    fn named_addresses_match_the_system_upgraders_pdas() {
+        // `from_system_program_name` at LEZ v0.4.1, computed independently. The live chain's
+        // `getProgramIds` lists the same.
         let expected = [
-            ("clock", "2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z"),
-            ("fee", "2TsGdKDWTY92X4vSBZzjzemZpThhyqNEdZJj3xBrQ9AZ"),
-            ("bridge", "99GUyPapsAwpRKEoEQKFNAT4WJtJJyCdBnSby7Ht7qp4"),
+            ("clock", "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2"),
+            ("fee", "A4mG7xw3u7HTf93mshirDTaxTNRe1XoxsNULwTdHEagv"),
+            ("bridge", "FWNkCaAi28cvmPWSyGKyrXrpzBcKDnws79b2oihTkTbB"),
             (
                 "sequencer_stake",
-                "5NbpF2r22SE97w1PhFcy5JBwfRrRrUvJToLzUR94EtyW",
+                "Eh9qoActBRwoXhy6A2taVbanTVTCRnggNP9yfJSBkE9x",
             ),
         ];
         for (name, id) in expected {
             assert_eq!(named_id(name), id, "{name}");
         }
+        assert_eq!(
+            builtins().iter().find(|b| b.name == "system_upgrader").map(|b| b.id.as_str()),
+            Some("J6UnDBpacT9KHuHQMaXTcUFzmBDvQ5hTNEd1kALa2Hbr")
+        );
     }
 
-    /// Both computed by lee_core and clock_core at v0.4.0-rc3.
+    /// Both as lee_core and clock_core compute them at v0.4.1.
     #[test]
     fn derived_addresses_match_lee_core() {
         assert_eq!(public_pda(&[7; 32], &[1; 32]), "B8eG72E2vv9kQRMotzFsRMyL4vvdVHZTArYZwtXLDinp");
         assert_eq!(
             clock_actor(),
-            "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT@2hwaRW8sMnyKLLRbDRw8k68tiv9bnfq98oxcdtcp157Z"
+            "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT@7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2"
         );
     }
 
     #[test]
     fn lists_everything_once() {
         let all = builtins();
-        assert_eq!(all.len(), 2 + GUEST_NAMES.len());
+        assert_eq!(all.len(), 3 + GUEST_NAMES.len());
         let mut ids: Vec<&str> = all.iter().map(|b| b.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();

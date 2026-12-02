@@ -2,7 +2,7 @@
 # and the IDL depend on), this crate (the handler), and `methods/` (the one-line guest).
 #
 # Its own workspace, so it builds on its own from jz-progs. Cargo.lock and rust-toolchain.toml are
-# lez-programs' (LEZ v0.4.0-rc3, Rust 1.94.0), so the versions match its programs.
+# lez-programs' (LEZ v0.4.1 here; lez-programs is on v0.4.0-rc6, Rust 1.94.0), so the versions match its programs.
 
 [package]
 name = "payroll_program"
@@ -15,13 +15,13 @@ workspace = true
 
 [dependencies]
 # Not `workspace = true`: that would inherit the `host` feature into the guest build.
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 payroll_core = { path = "core" }
 borsh = { version = "1.5", features = ["derive"] }
 
 [dev-dependencies]
 # `host` derives `Debug`/`PartialEq` on `Response`, for assertions.
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0-rc3", features = ["host"] }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host"] }
 
 [workspace]
 members = [".", "core", "methods"]

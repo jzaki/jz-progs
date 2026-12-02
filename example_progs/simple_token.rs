@@ -127,7 +127,7 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
             Response::set_state(borsh::to_vec(&treasury).unwrap())
         }
         Message::Transfer { to, amount } => {
-            assert!(input.is_authorized, "only the holder transfers");
+            assert!(input.is_authorized(), "only the holder transfers");
             let post = decode_balance(&input.pre_state)
                 .checked_sub(amount)
                 .expect("transfer exceeds the balance");
@@ -150,7 +150,7 @@ fn handle_message(input: &ReceiveInput, message: Message) -> Response {
 /// The admin acting through their seat: signed, and not relayed by another program.
 fn assert_admin_call(input: &ReceiveInput) {
     assert!(
-        input.is_authorized && input.from.is_none(),
+        input.is_authorized() && input.from.is_none(),
         "only the account's owner calls, by a transaction they sign"
     );
 }
@@ -244,7 +244,7 @@ mod tests {
         ReceiveInput {
             receiver,
             from,
-            is_authorized,
+            grants: is_authorized.then_some(receiver).into_iter().collect(),
             pre_state: pre_state.into(),
             message: Vec::new(),
         }

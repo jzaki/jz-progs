@@ -50,19 +50,19 @@ case $cmd in
   fund) treasury >/dev/null; "$SPEL" transfer --from "$SEAT" --to treasury --amount "${1:?amount}" ;;
   open)
     treasury >/dev/null
-    sp send --root "$SEAT" -- open --treasury treasury --period-ms "${1:?period-ms}" ;;
+    sp send --root "$SEAT" --signer "$SEAT" -- open --treasury treasury --period-ms "${1:?period-ms}" ;;
   set-employee)
-    sp send --root "$SEAT" -- set-employee --employee "${1:?employee}" --amount "${2:?pay}" ;;
+    sp send --root "$SEAT" --signer "$SEAT" -- set-employee --employee "${1:?employee}" --amount "${2:?pay}" ;;
   accrue)
     period=${1:-$(current_period)}
     echo "accruing up to period $period" >&2
-    sp send --root "$SEAT" -- accrue --period "$period" ;;
+    sp send --root "$SEAT" --signer "$SEAT" -- accrue --period "$period" ;;
   pay)
     # The credit is sealed to the employee, and waits for them (`wallet pending receive`).
-    sp send --root "$SEAT" --seal "${1:?employee}" -- pay --employee "$1" ;;
+    sp send --root "$SEAT" --signer "$SEAT" --seal "${1:?employee}" -- pay --employee "$1" ;;
   withdraw)
     # The seat's balance takes part, so its credit applies in this transaction.
-    sp send --root "$SEAT" --actor "$SEAT@native" -- withdraw --amount "${1:?amount}" ;;
+    sp send --root "$SEAT" --signer "$SEAT" --actor "$SEAT@native" -- withdraw --amount "${1:?amount}" ;;
   show)
     sp inspect treasury
     for account in "$SEAT" treasury $(sp inspect treasury 2>/dev/null | jq -r '.employees[].account'); do

@@ -125,9 +125,9 @@
       ]
     }
   ],
-  "state": {
-    "defined": "VaultState"
-  },
+  "state_types": [
+    "VaultState"
+  ],
   "types": [
     {
       "name": "Action",
