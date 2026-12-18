@@ -1,5 +1,11 @@
 # Anatomy of an LEZ transaction as a ZK rollup
 
+> **Disclaimer: the cryptography here will change.** Post-quantum and AI-related updates are coming to the cryptographic functions this design uses, so treat the named primitives as current choices, not fixed ones. For example:
+> - **Groth16 over BN254**, for the STF proofs. Its security rests on pairing and discrete-log assumptions, which a large quantum computer breaks.
+> - **Ed25519**, for the sequencer signatures on inscriptions. Its security rests on the same kind of discrete-log assumption.
+>
+> The structure (inscribe, then prove one step at a time) doesn't depend on these choices, but proof sizes, gas costs and the fixed size of the verification key may.
+
 A companion to [ANATOMY_OF_A_TX.md](ANATOMY_OF_A_TX.md). That document follows a transaction through LEZ as it runs today, on a plain Bedrock channel. This one follows the same transaction through LEZ as it could run on a **ZK channel**, the channel kind specified in [Mantle ZK Channels](https://github.com/logos-co/logos-lips/blob/master/docs/blockchain/raw/bedrock-mantle-zk-channels.md) (LIP 252).
 
 **Sources:**
