@@ -13,14 +13,14 @@ Everything here is a design sketch. The spec defines what Bedrock checks. How LE
 
 ## The idea in one paragraph
 
-On a ZK channel, the L1 checks validity as well as ordering. Sequencers still take turns to inscribe blocks, and the L1 still doesn't read them. But each inscription then waits for a **step**: anyone can post a `ZK_CHANNEL_PROVE` carrying a Groth16 proof that the channel's state transition function (STF) takes the old state root to a new one for exactly that inscription. The ledger verifies the proof, stores the new state root, and moves the channel's funds as the proof says. It proves inscriptions one at a time, oldest first, so the proven state is always a prefix of the channel. Validity no longer rests on every node replaying, and an invalid block no longer needs slashing to be punished: it simply can't be proven to do anything.
+On a ZK channel, the L1 checks validity as well as ordering. Sequencers still take turns to inscribe blocks, and the L1 still doesn't read them. But each inscription then waits for a **step**: anyone can post a `ZK_CHANNEL_PROVE` carrying a Groth16 proof that the channel's state transition function (STF) takes the old state root to a new one for exactly that inscription. The ledger verifies the proof, stores the new state root, and moves the channel's funds as the proof says. It proves inscriptions one at a time, oldest first, so the proven state is always a prefix of the channel. Validity no longer rests on every node replaying, and an invalid block can't change state. Slashing is still needed, to stop a sequencer wasting its turns, but the STF can slash in the same step that proves the block invalid.
 
 ## What changes, at a glance
 
 | | LEZ today (plain channel) | LEZ on a ZK channel |
 |---|---|---|
 | Who checks a block | Every node, by replay | The L1, by verifying one STF proof per inscription |
-| Invalid block | Skipped on replay, producer slashed once final | Proven as a no-op step (recommended by the LIP), state root unchanged |
+| Invalid block | Skipped on replay, producer slashed once final | Proven as a no-op step (recommended by the LIP); the STF can slash the producer in that step *(LEZ choice)* |
 | State on L1 | Payload only | Payload, plus a verified `state_root` per proven step |
 | Deposits | `ChannelTransfer` pinning, threshold of accredited keys | `ZK_CHANNEL_DEPOSIT` queues it; a step mints it |
 | Withdrawals | Disabled | Payouts of a step create notes in the L1 ledger |
@@ -37,7 +37,11 @@ One thing should change *(LEZ choice)*: the block timestamp. Today the producer 
 
 ### 4b. Between build and inscription
 
-Still nobody checks the block before it goes out. The difference is what happens after: an invalid block can't be proven valid, so the sequencer can waste its turn but can't change state.
+Still nobody checks the block before it goes out. The difference is what happens after: an invalid block can't be proven valid, so the sequencer can't change state. It can still waste its turn, and without a penalty that becomes an attack:
+- **It holds the turn.** `posting_timeout` only skips a holder that posts *nothing*; an invalid block counts as posting. Only `posting_timeframe` moves the turn on, so LEZ must keep it non-zero.
+- **It costs provers.** Every invalid inscription needs a proven no-op step before any later block can be proven. A block that fails on its last transaction costs as much to prove as a valid one, and the prover pays the Mantle fee.
+
+So slashing is still needed, for liveness rather than safety. See [Accountability](#how-consensus-is-achieved).
 
 ### 5. Inscribe: `ZK_CHANNEL_INSCRIBE`
 
@@ -123,7 +127,7 @@ Same RPCs as today. What's new is that the L1 holds a verified `state_root`. If 
 | Who may write | Accredited keys, rotated by slot. The STF now sets them through `next_config`. |
 | Validity | One Groth16 STF proof per inscription, verified by the L1 ledger. |
 | Value conservation | Enforced by the ledger, independent of the STF: every transfer of a step balances exactly. |
-| Accountability | No longer needed for safety. An STF *could* still burn a producer's stake in the no-op step for an invalid block *(LEZ choice)*, because the proof shows the block was invalid. No approvals would be needed. |
+| Accountability | Needed for liveness, not safety. The STF burns the producer's stake and drops its key (via `next_config`) in the no-op step for an invalid block *(LEZ choice)*. The proof shows the fault, and the ledger has already checked the signer, so no approvals are needed. No wait for finality either: if the inscription is reorged away, so is the step that slashed for it. |
 | Committee membership | `sequencer_stake` in proven state, written into the channel config by a step. No ⅔ signature round. |
 | Upgrades | A new verification key goes in `next_config`, under whatever rule the current STF enforces. |
 
@@ -132,7 +136,7 @@ Same RPCs as today. What's new is that the L1 holds a verified `state_root`. If 
 | Stage | What you trust | What you no longer need to trust |
 |---|---|---|
 | Submission, turn | As today: the sequencer you reach, and rotation to get past one that censors. | |
-| Sequencers | To inscribe at all. With `posting_timeframe` set, a sequencer can only **delay** a transaction until an honest one takes the turn. With no inscriptions, nothing can be proven and the channel's funds are frozen. The ledger has no forced exit. | To build valid blocks: an invalid one is a no-op. |
+| Sequencers | To inscribe at all. With `posting_timeframe` set, a sequencer can only **delay** a transaction until an honest one takes the turn. With no inscriptions, nothing can be proven and the channel's funds are frozen. The ledger has no forced exit. | To build valid blocks: an invalid one is a no-op for its transactions. It still costs a turn and a proof, which slashing deters. |
 | Block validity | The STF circuit, the rule by which it changes its own key, and the Groth16 setup of each key. A faulty circuit or a forgeable key can **pay the channel's funds to anyone**. | Your own replay or the node you query. The committee. |
 | Value | Nothing beyond the L1: steps can misallocate the channel's funds but can't create value. So channel notes can safely count towards Proof of Stake. | |
 | Deposits | That a sequencer eventually mints yours. There is no refund. | The committee threshold that pins deposits today. |
@@ -145,6 +149,7 @@ The main shift: today you trust ⅔ of the committee for committee changes, slas
 ## Open questions for LEZ
 
 - **Proving cost.** Proving every block, public program execution included, in RISC0 and wrapping each in Groth16. Today public transactions are never proven.
+- **Proving invalid blocks.** A no-op step has to prove *why* a block fails, which can cost as much as proving a valid one. Should the STF, or the prover reward, make an invalid block's producer pay for it?
 - **Wrapper circuit.** A Groth16 circuit with the eight LIP inputs around a RISC0 receipt, and its own setup.
 - **Forced inclusion.** A deposit's own `inscription` reaches L1 without a sequencer, but only takes effect when a step mints it. Could the STF force a step to mint deposits older than some slot? The ledger doesn't track pending deposits in the state root, so the STF would need to.
 - **Migration.** `ZK_CHANNEL_CREATE` takes a `parent`, so a ZK channel can continue an existing lineage. LEZ's plain channel could hand over to a ZK channel with the current state root as its initial state.
